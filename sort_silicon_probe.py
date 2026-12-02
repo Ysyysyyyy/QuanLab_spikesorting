@@ -56,6 +56,7 @@ except ImportError:
 import spikeinterface.full as si
 import spikeinterface.exporters as sexp
 from spikeinterface.core.base import minimum_spike_dtype
+from spikeinterface.core.npzsortingextractor import NpzSortingExtractor
 from probeinterface import Probe, generate_linear_probe, read_probeinterface, read_prb
 
 
@@ -125,11 +126,34 @@ def _si_numpy1_from_samples_compat():
                 np.argsort = orig_argsort
 
     si.BaseSorting._compute_and_cache_spike_vector = _compat_cache_sv
+    orig_npz_write = NpzSortingExtractor.write_sorting
+
+    @classmethod
+    def _compat_npz_write(cls, sorting, save_path):
+        try:
+            return orig_npz_write(sorting, save_path)
+        except TypeError as exc:
+            if "stable" not in str(exc):
+                raise
+
+            def _argsort_compat(a, axis=-1, kind=None, order=None, *, stable=None):
+                if stable is not None:
+                    kind = "stable" if stable else kind
+                return orig_argsort(a, axis=axis, kind=kind, order=order)
+
+            np.argsort = _argsort_compat
+            try:
+                return orig_npz_write(sorting, save_path)
+            finally:
+                np.argsort = orig_argsort
+
+    NpzSortingExtractor.write_sorting = _compat_npz_write
     try:
         yield
     finally:
         si.NumpySorting.from_samples_and_labels = orig_fn
         si.BaseSorting._compute_and_cache_spike_vector = orig_cache_sv
+        NpzSortingExtractor.write_sorting = orig_npz_write
 
 # Configure logging
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(message)s"
@@ -354,6 +378,7 @@ def run_silicon_sorting_pipeline(
     nblocks: int = 1,
     sampling_frequency: float | None = None,
     ms5_scheme: str = "2",
+    detect_sign: int = -1,
     detect_threshold: float | None = None,
     tdc2_peak_sign: str = "neg",
     tdc2_motion_correction: bool = False,
@@ -460,18 +485,19 @@ def run_silicon_sorting_pipeline(
         ms5_params = {
             "scheme": str(ms5_scheme),
             "detect_threshold": eff_thresh,
-            "detect_sign": -1,
+            "detect_sign": int(detect_sign),
             "detect_time_radius_msec": 0.5,
             "filter": False,
         }
-        sorting = si.run_sorter(
-            sorter_name="mountainsort5",
-            recording=rec_pre,
-            folder=str(sorter_work_dir),
-            remove_existing_folder=True,
-            verbose=True,
-            **ms5_params,
-        )
+        with _si_numpy1_from_samples_compat():
+            sorting = si.run_sorter(
+                sorter_name="mountainsort5",
+                recording=rec_pre,
+                folder=str(sorter_work_dir),
+                remove_existing_folder=True,
+                verbose=True,
+                **ms5_params,
+            )
     elif sorter == "tridesclous2":
         # Tridesclous 2 official CPU pipeline (Samuel Garcia / SpikeInterface)
         eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.0
@@ -569,11 +595,18 @@ def run_silicon_sorting_pipeline(
         verbose=True,
     )
 
-    # Write cluster_group.tsv for Phy
+    # Write cluster_group.tsv and official channel_shanks.npy for Phy
     with open(phy_dir / "cluster_group.tsv", "w", encoding="utf-8") as f:
         f.write("cluster_id\tgroup\n")
         for uid in unit_ids:
             f.write(f"{uid}\t{qm_df.loc[uid, 'group']}\n")
+
+    shanks = rec_pre.get_property("shank_id")
+    if shanks is None:
+        shanks = rec_pre.get_property("group")
+    if shanks is None:
+        shanks = np.zeros(rec_pre.get_num_channels(), dtype=np.int32)
+    np.save(phy_dir / "channel_shanks.npy", np.asarray(shanks, dtype=np.int32))
 
     metadata = {
         "pipeline_script": "sort_silicon_probe.py",
@@ -593,6 +626,7 @@ def run_silicon_sorting_pipeline(
             "probe_file": probe_file,
             "nblocks": nblocks,
             "ms5_scheme": ms5_scheme,
+            "detect_sign": detect_sign,
             "detect_threshold": detect_threshold,
             "tdc2_peak_sign": tdc2_peak_sign,
             "tdc2_motion_correction": tdc2_motion_correction,
@@ -632,6 +666,7 @@ def main() -> None:
     parser.add_argument("--nblocks", type=int, default=1, help="Kilosort 4 drift blocks (1=rigid, 5=non-rigid).")
     parser.add_argument("--sampling-frequency", type=float, default=None, help="Sampling rate in Hz (required only for binary format).")
     parser.add_argument("--ms5-scheme", type=str, default="2", choices=["1", "2", "3"], help="MountainSort 5 scheme (1, 2, or 3).")
+    parser.add_argument("--detect-sign", type=int, default=-1, choices=[-1, 0, 1], help="MountainSort 5 spike detection polarity: -1 (negative), 0 (bidirectional), 1 (positive).")
     parser.add_argument("--detect-threshold", type=float, default=None, help="Detection threshold in MAD sigmas (default: 5.5 for MS5, 5.0 for TDC2).")
     parser.add_argument("--tdc2-peak-sign", type=str, default="neg", choices=["neg", "pos", "both"], help="Tridesclous 2 peak detection polarity.")
     parser.add_argument("--tdc2-motion-correction", action="store_true", default=False, help="Enable Tridesclous 2 built-in DREDge motion correction.")
@@ -652,6 +687,7 @@ def main() -> None:
         nblocks=args.nblocks,
         sampling_frequency=args.sampling_frequency,
         ms5_scheme=args.ms5_scheme,
+        detect_sign=args.detect_sign,
         detect_threshold=args.detect_threshold,
         tdc2_peak_sign=args.tdc2_peak_sign,
         tdc2_motion_correction=args.tdc2_motion_correction,
