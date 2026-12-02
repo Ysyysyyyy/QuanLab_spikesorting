@@ -60,6 +60,7 @@ except ImportError:
 import spikeinterface.full as si
 import spikeinterface.exporters as sexp
 from spikeinterface.core.base import minimum_spike_dtype
+from spikeinterface.core.npzsortingextractor import NpzSortingExtractor
 from probeinterface import Probe
 
 
@@ -129,11 +130,34 @@ def _si_numpy1_from_samples_compat():
                 np.argsort = orig_argsort
 
     si.BaseSorting._compute_and_cache_spike_vector = _compat_cache_sv
+    orig_npz_write = NpzSortingExtractor.write_sorting
+
+    @classmethod
+    def _compat_npz_write(cls, sorting, save_path):
+        try:
+            return orig_npz_write(sorting, save_path)
+        except TypeError as exc:
+            if "stable" not in str(exc):
+                raise
+
+            def _argsort_compat(a, axis=-1, kind=None, order=None, *, stable=None):
+                if stable is not None:
+                    kind = "stable" if stable else kind
+                return orig_argsort(a, axis=axis, kind=kind, order=order)
+
+            np.argsort = _argsort_compat
+            try:
+                return orig_npz_write(sorting, save_path)
+            finally:
+                np.argsort = orig_argsort
+
+    NpzSortingExtractor.write_sorting = _compat_npz_write
     try:
         yield
     finally:
         si.NumpySorting.from_samples_and_labels = orig_fn
         si.BaseSorting._compute_and_cache_spike_vector = orig_cache_sv
+        NpzSortingExtractor.write_sorting = orig_npz_write
 
 # Configure logging
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(message)s"
@@ -344,6 +368,9 @@ def run_continuous_tetrode_sorting_pipeline(
     inter_tetrode_spacing: float = 300.0,
     sorter: str = "kilosort4",
     ms5_scheme: str = "1",
+    detect_sign: int = -1,
+    detect_threshold: float | None = None,
+    tdc2_peak_sign: str | None = None,
     sampling_frequency: float | None = None,
 ) -> Path:
     """Run full automated spike sorting for Continuous Microwire Tetrode Arrays."""
@@ -466,30 +493,41 @@ def run_continuous_tetrode_sorting_pipeline(
             **ks4_params,
         )
     elif sorter == "mountainsort5":
+        eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.5
         ms5_params = {
             "scheme": str(ms5_scheme),  # MountainSort 5 scheme (1: exact tetrode clustering, 2: classifier training, 3: block drift)
-            "detect_threshold": 5.5,
-            "detect_sign": -1,
+            "detect_threshold": eff_thresh,
+            "detect_sign": int(detect_sign),
             "detect_time_radius_msec": 0.5,
             "filter": False,
         }
-        logger.info(f"  Running MountainSort 5 Scheme {ms5_scheme} by group (independent tetrode clustering)...")
-        sorting = si.run_sorter_by_property(
-            sorter_name="mountainsort5",
-            recording=rec_pre,
-            grouping_property="group",
-            folder=str(sorter_work_dir),
-            remove_existing_folder=True,
-            verbose=True,
-            **ms5_params,
+        logger.info(
+            f"  Running MountainSort 5 Scheme {ms5_scheme} by group "
+            f"(detect_sign={detect_sign}, threshold={eff_thresh})..."
         )
+        with _si_numpy1_from_samples_compat():
+            sorting = si.run_sorter_by_property(
+                sorter_name="mountainsort5",
+                recording=rec_pre,
+                grouping_property="group",
+                folder=str(sorter_work_dir),
+                remove_existing_folder=True,
+                verbose=True,
+                **ms5_params,
+            )
     elif sorter == "tridesclous2":
         # Tridesclous 2 official CPU pipeline (Samuel Garcia / SpikeInterface)
         # Highly efficient CPU template matching & peeling by tetrode group
+        eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.0
+        eff_peak_sign = (
+            str(tdc2_peak_sign)
+            if tdc2_peak_sign is not None
+            else ({-1: "neg", 0: "both", 1: "pos"}[int(detect_sign)])
+        )
         tdc2_params = {
             "apply_preprocessing": False,  # Preprocessing (Bandpass + CMR) already applied in Stage 3
-            "detect_threshold": 5.0,
-            "peak_sign": "neg",
+            "detect_threshold": eff_thresh,
+            "peak_sign": eff_peak_sign,
             "n_peaks_per_channel": 5000,
             "n_svd_components_per_channel": 5,
             "n_pca_features": 6,
@@ -497,7 +535,9 @@ def run_continuous_tetrode_sorting_pipeline(
             "min_firing_rate": 0.1,
             "save_array": False,  # Avoids zarr>=3 incompatibility in SI 0.105 while still saving final sorting
         }
-        logger.info("  Running Tridesclous 2 by group (independent tetrode clustering)...")
+        logger.info(
+            f"  Running Tridesclous 2 by group (peak_sign={eff_peak_sign}, threshold={eff_thresh})..."
+        )
         with _si_numpy1_from_samples_compat():
             sorting = si.run_sorter_by_property(
                 sorter_name="tridesclous2",
@@ -572,11 +612,18 @@ def run_continuous_tetrode_sorting_pipeline(
         verbose=True,
     )
 
-    # Write cluster_group.tsv for Phy
+    # Write cluster_group.tsv and official channel_shanks.npy for Phy
     with open(phy_dir / "cluster_group.tsv", "w", encoding="utf-8") as f:
         f.write("cluster_id\tgroup\n")
         for uid in unit_ids:
             f.write(f"{uid}\t{qm_df.loc[uid, 'group']}\n")
+
+    shanks = rec_pre.get_property("shank_id")
+    if shanks is None:
+        shanks = rec_pre.get_property("group")
+    if shanks is None:
+        shanks = np.zeros(rec_pre.get_num_channels(), dtype=np.int32)
+    np.save(phy_dir / "channel_shanks.npy", np.asarray(shanks, dtype=np.int32))
 
     metadata = {
         "pipeline_script": "sort_continuous_tetrode.py",
@@ -595,6 +642,9 @@ def run_continuous_tetrode_sorting_pipeline(
             "probe_pitch": probe_pitch,
             "inter_tetrode_spacing": inter_tetrode_spacing,
             "ms5_scheme": ms5_scheme,
+            "detect_sign": detect_sign,
+            "detect_threshold": detect_threshold,
+            "tdc2_peak_sign": tdc2_peak_sign,
         },
     }
     with open(output_dir / "sorting_metadata.json", "w", encoding="utf-8") as f:
@@ -625,6 +675,9 @@ def main() -> None:
     parser.add_argument("--inter-tetrode-spacing", type=float, default=300.0, help="Distance between distinct tetrodes (um).")
     parser.add_argument("--sorter", type=str, default="kilosort4", choices=["kilosort4", "mountainsort5", "tridesclous2"], help="Spike sorter engine.")
     parser.add_argument("--ms5-scheme", type=str, default="1", choices=["1", "2", "3"], help="MountainSort 5 scheme: '1' (exact un-subsampled clustering, recommended for tetrodes), '2' (classifier training), or '3' (block-based drift tracking).")
+    parser.add_argument("--detect-sign", type=int, default=-1, choices=[-1, 0, 1], help="Spike detection polarity for MS5/TDC2: -1 (negative troughs), 0 (bidirectional negative + positive/inverted), 1 (positive peaks).")
+    parser.add_argument("--detect-threshold", type=float, default=None, help="Detection threshold in MAD sigmas (default: 5.5 for MS5, 5.0 for TDC2).")
+    parser.add_argument("--tdc2-peak-sign", type=str, default=None, choices=["neg", "pos", "both"], help="Explicit Tridesclous 2 peak polarity override (auto-mapped from --detect-sign if omitted).")
     parser.add_argument("--sampling-frequency", type=float, default=None, help="Sampling rate in Hz (required only for binary format).")
 
     args = parser.parse_args()
@@ -637,6 +690,9 @@ def main() -> None:
         inter_tetrode_spacing=args.inter_tetrode_spacing,
         sorter=args.sorter,
         ms5_scheme=args.ms5_scheme,
+        detect_sign=args.detect_sign,
+        detect_threshold=args.detect_threshold,
+        tdc2_peak_sign=args.tdc2_peak_sign,
         sampling_frequency=args.sampling_frequency,
     )
 

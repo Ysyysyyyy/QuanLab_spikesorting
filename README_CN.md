@@ -195,6 +195,7 @@ python sort_silicon_probe.py `
 | `--nblocks` | `1` | `int` | Kilosort 4 漂移校正块数（`1` = 刚体漂移，`5` = 非刚体漂移）。 |
 | `--sampling-frequency` | `None` | `float` | 采样率 Hz（仅 `--data-format binary` 时必需）。 |
 | `--ms5-scheme` | `2` | `1`, `2`, `3` | MountainSort 5 方案（`1` 全量，`2` 分类器训练，`3` 时间块漂移追踪）。 |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | MountainSort 5 检测极性（`-1` 仅负向波谷，`0` 正负双向/含倒置波形，`1` 仅正向波峰）。 |
 | `--detect-threshold` | `None` | `float` | 阈值倍数（MAD $\sigma$）；留空时 MS5 默认 `5.5`，TDC2 默认 `5.0`。 |
 | `--tdc2-peak-sign` | `neg` | `neg`, `pos`, `both` | Tridesclous 2 检测脉冲极性。 |
 | `--tdc2-motion-correction` | `False` | flag | 启用 Tridesclous 2 内置 DREDge 组织漂移校正（自动改用未全局 CMR 的干净通道流并由 TDC2 内部预处理）。 |
@@ -250,7 +251,12 @@ python sort_continuous_tetrode.py `
 | `--inter-tetrode-spacing` | `300.0` | `float` | 不同四极管束之间的物理间距（$\mu\text{m}$）。 |
 | `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | 分选算法引擎。 |
 | `--ms5-scheme` | `1` | `1`, `2`, `3` | MountainSort 5 方案（`1` 无抽样精确聚类，四极管推荐；`2` 分类器训练；`3` 分块漂移追踪）。 |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | MS5/TDC2 脉冲检测极性（`-1` 负向波谷，`0` 正负双向/可检出倒置波形，`1` 正向波峰）。 |
+| `--detect-threshold` | `None` | `float` | 检测阈值倍数（MAD $\sigma$，留空时 MS5 默认 `5.5`，TDC2 默认 `5.0`）。 |
+| `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | 显式覆盖 Tridesclous 2 检测极性（默认由 `--detect-sign` 自动映射）。 |
 | `--sampling-frequency` | `None` | `float` | 采样率 Hz（仅 `binary` 格式必需）。 |
+
+> **Phy `sh` 列与 `ch` 排序提示**：`sort_continuous_tetrode.py` 与 `sort_silicon_probe.py` 会自动导出 `channel_shanks.npy`，使 Phy `ClusterView` 的 `sh` 列正确显示 `0..N-1` 四极管/Shank 编号；另外 Phy 的 `ch` 列按字符串字典序排序（`'60'` 会排在 `'7'` 前），建议点击 **`depth`** 列按电极物理顺序排序。
 
 ---
 

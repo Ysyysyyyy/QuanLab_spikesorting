@@ -2160,3 +2160,15 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 - `sort_silicon_probe.py --sorter tridesclous2` 与 `sort_continuous_tetrode.py --sorter tridesclous2` 合成端到端实测通过，并完成 `phylib.io.model.load_model` 校验；
 - 4 个未修改基线脚本（`convert_mclust_to_phy.py`、`invivo_tetrode_plugins.py`、`sort_tetrode_snippets.py`、`sort_tetrode_snippets_ms5_aligned.py`）SHA-256 校验和 100% 不变；
 - 重建 `invivo_ephys_preprocessing.zip`（含 GitHub 仓库标准文件，排除 `df-trasnforms/` 与缓存，`zipfile.ZipFile.testzip()` 返回 `None`）。
+
+---
+
+## 第三十三阶段：连续四极管与硅探针双向极性检测 (`--detect-sign`)、Phy `channel_shanks.npy` 导出与 MS5 `NpzSortingExtractor` 兼容加固 (2026-12-02)
+
+### 1. 现象诊断与源码核验
+1. **KS4 可见翻转波形而 MS5 不可见**：核验 `kilosort/spikedetect.py`（`torch.max(A.abs(), 0)` + `sign()`）与 `mountainsort5/core/detect_spikes.py`（`detect_sign=-1` 仅检测负谷、`0` 对应 `-np.abs(traces)` 双向检测），确认连续脚本原先锁定 `detect_sign=-1` 导致正向/倒置波形被 MS5 阈值阶段跳过。
+2. **Phy `ClusterView` 中 `sh` 全 `0` 且 `ch` `7/8/9` 排在 `60/62` 后**：核验 `spikeinterface/exporters/to_phy.py` 仅写出 `channel_groups.npy`，而 `phylib/io/model.py` 仅读取 `channel_shanks.npy`；`ch` 排序为 Phy `BaseController._get_channel_labels` 字符串字典序所致（需按 `depth` 数值排序）。
+
+### 2. 核心改进与实测验证
+- [`sort_continuous_tetrode.py`](sort_continuous_tetrode.py) 新增 `--detect-sign`（`-1`/`0`/`1`）、`--detect-threshold`、`--tdc2-peak-sign` 与 `phy_export/channel_shanks.npy` 自动写出；[`sort_silicon_probe.py`](sort_silicon_probe.py) 同步新增 `--detect-sign` 与 `channel_shanks.npy` 自动写出；两脚本 `_si_numpy1_from_samples_compat()` 同步覆盖 `NpzSortingExtractor.write_sorting`（修复 SI `0.105` + NumPy `1.26.4` 运行 MS5 写入 `firings.npz` 的 `stable=True` 报错）。
+- **端到端双向极性实测**：构造 16 通道（4 四极管）混合负向（T0/T2）与倒置正向（T1/T3）脉冲，运行 `sort_continuous_tetrode.py --sorter mountainsort5 --detect-sign 0` 与 `sort_silicon_probe.py --sorter mountainsort5 --detect-sign 0`，`phylib.io.model.load_model` 校验全部通过（精确检出全部 4 个 shank `0..3` 与 `channel_shanks.npy`）；10 份未改动脚本 SHA-256 100% 不变；重建 `invivo_ephys_preprocessing.zip`（`testzip() == None`）并推送至 GitHub `origin/main`。

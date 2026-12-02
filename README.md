@@ -199,6 +199,7 @@ python sort_silicon_probe.py `
 | `--nblocks` | `1` | `int` | Kilosort 4 drift blocks (`1` = rigid drift, `5` = non-rigid drift). |
 | `--sampling-frequency` | `None` | `float` | Sampling rate in Hz (required only when `--data-format binary`). |
 | `--ms5-scheme` | `2` | `1`, `2`, `3` | MountainSort 5 scheme (`1` all-events, `2` classifier training, `3` block drift). |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | MountainSort 5 spike detection polarity (`-1` negative troughs, `0` bidirectional negative + positive/inverted, `1` positive peaks). |
 | `--detect-threshold` | `None` | `float` | Detection threshold in MAD sigmas (auto-resolves to `5.5` for MS5 and `5.0` for TDC2). |
 | `--tdc2-peak-sign` | `neg` | `neg`, `pos`, `both` | Tridesclous 2 peak detection polarity. |
 | `--tdc2-motion-correction` | `False` | flag | Enable Tridesclous 2 built-in DREDge motion correction (uses `rec_clean` + TDC2 internal preprocessing). |
@@ -259,7 +260,12 @@ python sort_continuous_tetrode.py `
 | `--inter-tetrode-spacing` | `300.0` | `float` | Spatial separation between distinct tetrode shanks ($\mu\text{m}$). |
 | `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | Spike sorting engine. |
 | `--ms5-scheme` | `1` | `1`, `2`, `3` | MountainSort 5 scheme (`1` exact un-subsampled clustering recommended for tetrodes, `2` classifier, `3` block drift). |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | Spike detection polarity for MS5/TDC2 (`-1` negative troughs, `0` bidirectional negative + positive/inverted spikes, `1` positive peaks). |
+| `--detect-threshold` | `None` | `float` | Detection threshold in MAD sigmas (auto-resolves to `5.5` for MS5 and `5.0` for TDC2). |
+| `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | Explicit Tridesclous 2 peak polarity override (auto-mapped from `--detect-sign` if omitted). |
 | `--sampling-frequency` | `None` | `float` | Sampling rate in Hz (required only if `--data-format binary`). |
+
+> **Phy Shank Column (`sh`)**: `sort_continuous_tetrode.py` and `sort_silicon_probe.py` automatically export `channel_shanks.npy` alongside `export_to_phy` so Phy's `ClusterView` displays exact tetrode/shank IDs (`0..N-1`) and restricts `close_channels` per shank. Note: Phy sorts `ch` lexicographically as strings (`'60' < '7'`); sort by `depth` for numerical electrode order.
 
 ---
 

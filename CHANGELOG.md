@@ -3,6 +3,15 @@
 All notable changes to the **In-Vivo Electrophysiology Suite** are documented in this file.
 For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`SCRIPT_ITERATION_HISTORY.md`](SCRIPT_ITERATION_HISTORY.md).
 
+## [1.0.1] - 2026-12-02
+
+### Added
+- **Bidirectional Polarity (`--detect-sign`) & Threshold Controls**: Added `--detect-sign` (`-1`, `0` bidirectional including inverted waveforms, `1`), `--detect-threshold`, and `--tdc2-peak-sign` to `sort_continuous_tetrode.py`, and `--detect-sign` to `sort_silicon_probe.py`.
+- **Official Phy `channel_shanks.npy` Export**: Both `sort_continuous_tetrode.py` and `sort_silicon_probe.py` now explicitly write `phy_export/channel_shanks.npy` after `export_to_phy` so Phy `ClusterView` displays `sh = 0..N-1` instead of `0`.
+
+### Fixed
+- Extended `_si_numpy1_from_samples_compat()` in both continuous pipelines to also guard `NpzSortingExtractor.write_sorting` (`np.argsort(..., stable=True)`) when running MountainSort 5 under SpikeInterface `0.105+` on NumPy `1.26.x`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added
