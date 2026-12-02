@@ -182,32 +182,72 @@ python sort_silicon_probe.py `
 
 ### 全量参数详解 (`sort_silicon_probe.py`)
 
+#### 数据读取、并行运行时与探针几何
 | 参数 | 默认值 | 可选值 / 类型 | 参数含义与物理作用 |
 | :--- | :--- | :--- | :--- |
 | `--data-path` | 必填 | `str` | 连续宽频原始文件或文件夹路径。 |
-| `--output-dir` | `./silicon_sorted_results` | `str` | 输出目录（含 `phy_export/`、`sorting_analyzer/`、`sorting_metadata.json`）。 |
+| `--output-dir` | `./silicon_sorted_results` | `str` | 输出目录（含 `phy_export/`、`sorting_analyzer/`、`sorting_summary_table.tsv`、`sorting_metadata.json`）。 |
 | `--data-format` | `auto` | `str` | 数据格式：`auto`, `spikeglx`, `openephys`, `intan_rhd`, `intan_rhs`, `plexon`, `plexon2`, `neuralynx`, `binary`, `binary_folder`。 |
 | `--n-channels` | `None` | `int` | 通道总数（仅 `--data-format binary` 时必需）。 |
+| `--sampling-frequency` | `None` | `float` | 采样率 Hz（仅 `--data-format binary` 时必需）。 |
+| `--stream-id` | `None` | `str` | 多流数据流的 `stream_id`（如 Intan `'0'`、SpikeGLX `'imec0.ap'`）。 |
+| `--binary-dtype` | `int16` | `str` | 二进制文件采样数据类型（如 `int16`、`uint16`、`float32`）。 |
+| `--gain-to-uv` | `None` | `float` | 二进制文件微伏缩放系数（自动配置 `offset_to_uV=0.0`，使 `template_metrics` 以 $\mu\text{V}$ 计算）。 |
+| `--start-sec` / `--end-sec` | `None` | `float` | 可选截取时间区间（秒），通过 `rec.frame_slice(...)` 快速测试长时程片段。 |
+| `--n-jobs` | `1` | `int` | SpikeInterface 全局并行进程数（`si.set_global_job_kwargs`，`-1` 表示使用全部核心）。 |
+| `--chunk-duration` | `1s` | `str` | 并行分块大小。 |
 | `--probe-type` | `linear` | `linear`, `staggered` | 内置硅探针几何布局（单列线性或双列交错）。 |
 | `--probe-pitch` | `20.0` | `float` | 垂直相邻触点物理间距（$\mu\text{m}$）。 |
 | `--probe-file` | `None` | `str` | 可选自定义 ProbeInterface `.json` 或 `.prb` 探针文件（覆盖 `--probe-type`）。 |
+
+#### 预处理与分选引擎参数
+| 参数 | 默认值 | 可选值 / 类型 | 参数含义与物理作用 |
+| :--- | :--- | :--- | :--- |
+| `--freq-min` / `--freq-max` | `300.0` / `6000.0` | `float` | `si.bandpass_filter` 带通滤波截止频率（Hz）。 |
+| `--notch-freq` / `--notch-q` | `None` / `30.0` | `float` | 可选工频陷波频率（如 `50` 或 `60` Hz）及品质因数 Q（`si.notch_filter`）。 |
+| `--apply-phase-shift` | `False` | flag | 当记录含 `inter_sample_shift` 属性时执行 `si.phase_shift` 采样时间偏斜校正。 |
+| `--skip-bad-channel-detection` | `False` | flag | 跳过自动 `si.detect_bad_channels` 坏通道筛查。 |
+| `--remove-channels` | `None` | `str` | 逗号分隔的通道 ID 或 0-based 序号，在参考前手动剔除已知坏通道。 |
+| `--car-mode` | `global` | `global`, `local`, `none` | 公共参考模式（`si.common_reference`）。 |
+| `--car-operator` | `median` | `median`, `average` | 公共参考算子。 |
+| `--cache-preprocessed` | `False` | flag | 分选前将预处理信号缓存至 `preprocessed_cache/`（3 小时以上多段 RHD 强烈推荐）。 |
 | `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | 分选算法引擎。 |
 | `--nblocks` | `1` | `int` | Kilosort 4 漂移校正块数（`1` = 刚体漂移，`5` = 非刚体漂移）。 |
-| `--sampling-frequency` | `None` | `float` | 采样率 Hz（仅 `--data-format binary` 时必需）。 |
+| `--ks4-th-universal` / `--ks4-th-learned` | `9.0` / `8.0` | `float` | Kilosort 4 通用模板与学习模板检测阈值。 |
+| `--ks4-batch-size` | `60000` | `int` | Kilosort 4 每批处理采样点数。 |
+| `--ks4-dmin` / `--ks4-artifact-threshold` | `None` | `float` | 可选 Kilosort 4 垂直模板间距（$\mu\text{m}$）与伪迹截幅阈值。 |
+| `--ks4-templates-from-data` | `True` | `--ks4-templates-from-data` / `--no-ks4-templates-from-data` | 是否从数据中估计通用模板（硅探针默认 `True`）。 |
 | `--ms5-scheme` | `2` | `1`, `2`, `3` | MountainSort 5 方案（`1` 全量，`2` 分类器训练，`3` 时间块漂移追踪）。 |
-| `--detect-sign` | `-1` | `-1`, `0`, `1` | MountainSort 5 检测极性（`-1` 仅负向波谷，`0` 正负双向/含倒置波形，`1` 仅正向波峰）。 |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | MS5/TDC2 检测极性（`-1` 仅负向波谷，`0` 正负双向/含倒置波形，`1` 仅正向波峰）。 |
 | `--detect-threshold` | `None` | `float` | 阈值倍数（MAD $\sigma$）；留空时 MS5 默认 `5.5`，TDC2 默认 `5.0`。 |
-| `--tdc2-peak-sign` | `neg` | `neg`, `pos`, `both` | Tridesclous 2 检测脉冲极性。 |
+| `--ms5-detect-time-radius-ms` | `0.5` | `float` | MountainSort 5 时间去重半径（ms）。 |
+| `--ms5-npca-per-channel` / `--ms5-npca-per-subdivision` | `3` / `10` | `int` | MountainSort 5 单通道 PCA 维数与 IsoSplit 子空间维数。 |
+| `--ms5-scheme3-block-duration-sec` | `1800` | `int` | MountainSort 5 Scheme 3 时间分块时长（秒）。 |
+| `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | 显式覆盖 Tridesclous 2 检测极性（留空时由 `--detect-sign` 自动映射）。 |
 | `--tdc2-motion-correction` | `False` | flag | 启用 Tridesclous 2 内置 DREDge 组织漂移校正（自动改用未全局 CMR 的干净通道流并由 TDC2 内部预处理）。 |
 | `--tdc2-motion-preset` | `dredge_fast` | `str` | 启用 `--tdc2-motion-correction` 时使用的 DREDge 预设。 |
 | `--tdc2-n-peaks-per-channel` | `5000` | `int` | Tridesclous 2 每通道用于 SVD 聚类的最大峰值抽样数。 |
 | `--tdc2-min-firing-rate` | `0.1` | `float` | Tridesclous 2 保留单元的最低平均放电率（Hz）。 |
 
+#### 后处理、质量筛选与 Phy 导出控制
+| 参数 | 默认值 | 可选值 / 类型 | 参数含义与物理作用 |
+| :--- | :--- | :--- | :--- |
+| `--remove-duplicated-spikes` | `False` | flag | 分选后执行官方 `si.remove_duplicated_spikes(..., method="keep_first")`。 |
+| `--duplicate-censored-ms` | `0.3` | `float` | `--remove-duplicated-spikes` 的不应期去重窗口（ms）。 |
+| `--max-spikes-per-unit` | `300` | `int` | `random_spikes` / 波形 / PCA 每单元最大抽样数。 |
+| `--qc-max-isi` / `--qc-max-amp-cutoff` | `0.5` / `0.1` | `float` | 自动判定 `good` 单单元的 ISI 违例率上限与幅值截断上限。 |
+| `--qc-min-presence` / `--qc-min-snr` | `0.8` / `2.0` | `float` | 自动判定 `good` 单单元的存在率下限与信噪比下限。 |
+| `--no-apply-auto-groups` | `False` | flag | 将 Phy `cluster_group.tsv` 保持为 `unsorted`（仍会在 `curation_report.csv` 与 `sorting_summary_table.tsv` 保存自动质控结果）。 |
+| `--no-copy-binary` | `False` | flag | 不复制 `recording.dat` 至 `phy_export/`（大幅节省长时程录音磁盘空间）。 |
+| `--no-waveforms` | `False` | flag | 不导出 `_phy_spikes_subset.*` 单次波形叠加缓存。 |
+
+> **正相/倒置波形提示**：若记录中存在正相或倒置脉冲，推荐使用 **MountainSort 5（`--detect-sign 0`）** 或 **Kilosort 4**；SpikeInterface `0.105.4` 的 `tridesclous2` 内部 `MatchedFilteringPeakDetector` 会断言模板原型为负向峰值（`prototype[nbefore] < 0`），建议配合默认 `--detect-sign -1` 使用。
+
 ---
 
 ## 5. 离散微丝四极管连续宽频分选 (`sort_continuous_tetrode.py`)
 
-自动按每 4 通道构建独立 `shank_id`（束内 `--probe-pitch` 默认 $25\,\mu\text{m}$，束间 `--inter-tetrode-spacing` 默认 $300\,\mu\text{m}$），Kilosort 4 强制锁定 `nblocks=0` 与 `templates_from_data=False`（`wTEMP.npz`），MountainSort 5 与 Tridesclous 2 通过 `si.run_sorter_by_property(..., grouping_property="group")` 严格按四极管物理隔离运行。
+自动按每 4 通道构建独立 `shank_id`（束内 `--probe-pitch` 默认 $25\,\mu\text{m}$，束间 `--inter-tetrode-spacing` 默认 $300\,\mu\text{m}$），Kilosort 4 强制锁定 `nblocks=0`、`do_CAR=False` 与 `templates_from_data=False`（`wTEMP.npz`），MountainSort 5 与 Tridesclous 2 通过 `si.run_sorter_by_property(..., grouping_property="group")` 严格按四极管物理隔离运行。
 
 ### 三大引擎完整运行命令
 
@@ -223,13 +263,15 @@ python sort_continuous_tetrode.py `
   --sorter kilosort4 `
   --sampling-frequency 40000.0
 
-# MountainSort 5 (按组隔离运行, Scheme 1 / 2 / 3)
+# MountainSort 5 (按组隔离运行, 双向极性检测 + 预处理缓存)
 python sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ms5" `
   --data-format plexon `
   --sorter mountainsort5 `
-  --ms5-scheme 1
+  --ms5-scheme 1 `
+  --detect-sign 0 `
+  --cache-preprocessed
 
 # Tridesclous 2 (按组隔离运行, CPU SVD + Peeler)
 python sort_continuous_tetrode.py `
@@ -241,22 +283,22 @@ python sort_continuous_tetrode.py `
 
 ### 全量参数详解 (`sort_continuous_tetrode.py`)
 
+`sort_continuous_tetrode.py` 完整支持第 4 节中列出的数据读取/并行、预处理（`--freq-min`/`--freq-max`、`--notch-freq`、`--apply-phase-shift`、`--skip-bad-channel-detection`、`--remove-channels`、`--car-mode`/`--car-operator`、`--cache-preprocessed`）、KS4/MS5/TDC2 引擎参数与后处理/质控/Phy 导出参数，以下为四极管专属几何与默认值差异：
+
 | 参数 | 默认值 | 可选值 / 类型 | 参数含义与物理作用 |
 | :--- | :--- | :--- | :--- |
-| `--data-path` | 必填 | `str` | 连续宽频原始文件或文件夹路径。 |
-| `--output-dir` | `./continuous_tetrode_results` | `str` | 输出目录（含 `phy_export/`、`sorting_analyzer/`、`sorting_metadata.json`）。 |
-| `--data-format` | `auto` | `str` | 数据格式：`auto`, `spikeglx`, `openephys`, `intan_rhd`, `intan_rhs`, `plexon`, `plexon2`, `neuralynx`, `binary`, `binary_folder`。 |
-| `--n-channels` | `None` | `int` | 总通道数（必须为 4 的倍数；`binary` 格式必需）。 |
+| `--output-dir` | `./continuous_tetrode_results` | `str` | 输出目录（含 `phy_export/`、`sorting_analyzer/`、`sorting_summary_table.tsv`、`sorting_metadata.json`）。 |
+| `--n-channels` | `None` | `int` | 总通道数（未传 `--probe-file` 时必须为 4 的倍数；`binary` 格式必需）。 |
 | `--probe-pitch` | `25.0` | `float` | 同一四极管束内 4 根微丝的物理间距（$\mu\text{m}$）。 |
 | `--inter-tetrode-spacing` | `300.0` | `float` | 不同四极管束之间的物理间距（$\mu\text{m}$）。 |
-| `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | 分选算法引擎。 |
+| `--probe-file` | `None` | `str` | 可选自定义 ProbeInterface `.json` 或 `.prb` 探针文件（用于非标准通道映射转接板）。 |
 | `--ms5-scheme` | `1` | `1`, `2`, `3` | MountainSort 5 方案（`1` 无抽样精确聚类，四极管推荐；`2` 分类器训练；`3` 分块漂移追踪）。 |
-| `--detect-sign` | `-1` | `-1`, `0`, `1` | MS5/TDC2 脉冲检测极性（`-1` 负向波谷，`0` 正负双向/可检出倒置波形，`1` 正向波峰）。 |
-| `--detect-threshold` | `None` | `float` | 检测阈值倍数（MAD $\sigma$，留空时 MS5 默认 `5.5`，TDC2 默认 `5.0`）。 |
+| `--ks4-templates-from-data` | `False` | `--ks4-templates-from-data` / `--no-ks4-templates-from-data` | 是否从数据中估计模板（四极管默认 `False` 使用内置 `wTEMP.npz`，避免跨独立四极管间距的二维卷积崩溃）。 |
 | `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | 显式覆盖 Tridesclous 2 检测极性（默认由 `--detect-sign` 自动映射）。 |
-| `--sampling-frequency` | `None` | `float` | 采样率 Hz（仅 `binary` 格式必需）。 |
+| `--tdc2-n-peaks-per-channel` | `5000` | `int` | Tridesclous 2 每通道用于 SVD 聚类的最大峰值抽样数。 |
+| `--tdc2-min-firing-rate` | `0.1` | `float` | Tridesclous 2 保留单元的最低平均放电率（Hz）。 |
 
-> **Phy `sh` 列与 `ch` 排序提示**：`sort_continuous_tetrode.py` 与 `sort_silicon_probe.py` 会自动导出 `channel_shanks.npy`，使 Phy `ClusterView` 的 `sh` 列正确显示 `0..N-1` 四极管/Shank 编号；另外 Phy 的 `ch` 列按字符串字典序排序（`'60'` 会排在 `'7'` 前），建议点击 **`depth`** 列按电极物理顺序排序。
+> **Phy `sh` 列、0-based ID 对齐与 `ch` 排序提示**：`sort_continuous_tetrode.py` 与 `sort_silicon_probe.py` 均通过 `cluster_si_unit_ids.tsv` 严格对齐 0-based `cluster_id` 写出 `cluster_group.tsv`，自动导出 `channel_shanks.npy` 使 `sh` 列正确显示 `0..N-1`，计算 `template_similarity` + `template_metrics` + `correlograms`，在 `copy_binary=True` 时使用相对路径 `recording.dat`，并在导出后调用 `phylib.io.model.load_model` 自动验真；另外 Phy 的 `ch` 列按字符串字典序排序（`'60'` 会排在 `'7'` 前），建议点击 **`depth`** 列按电极物理顺序排序。
 
 ---
 
