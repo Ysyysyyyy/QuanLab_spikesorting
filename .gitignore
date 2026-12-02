@@ -1,0 +1,53 @@
+# Python / Cython / Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Raw electrophysiology recordings & large binaries (never commit to Git)
+*.plx
+*.pl2
+*.ntt
+*.ncs
+*.nse
+*.nst
+*.dat
+*.bin
+*.raw
+*.rhd
+*.rhs
+*.mat
+*.t64
+*.t32
+*.t
+
+# Sorting outputs, temporary test folders, and release archives
+phy_*/
+*_results/
+*_output/
+sorting_analyzer/
+sorter_*_work/
+_test_*/
+._*_staging_*/
+*.log
+invivo_ephys_preprocessing.zip
+
+# Local legacy MATLAB/MClust reference bundle
+df-trasnforms/

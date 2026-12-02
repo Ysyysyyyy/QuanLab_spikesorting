@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Ysyysyyyy
+Copyright (c) 2026 In-Vivo Electrophysiology Suite Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,3 +19,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-------------------------------------------------------------------------------
+Third-Party Bundled Components
+-------------------------------------------------------------------------------
+1. `bin/klustakwik.exe` — MaskedKlustaKwik (Kadir, Goodman & Harris, 2014),
+   distributed under the GNU General Public License (GPL).
+2. `wave_clus/` — Wave_clus 3.0.3 (Chaure, Rey & Quian Quiroga, 2018,
+   J. Neurophysiol. 120:1859-1871), distributed under GPL-3.0.
