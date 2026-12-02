@@ -2172,3 +2172,30 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 ### 2. 核心改进与实测验证
 - [`sort_continuous_tetrode.py`](sort_continuous_tetrode.py) 新增 `--detect-sign`（`-1`/`0`/`1`）、`--detect-threshold`、`--tdc2-peak-sign` 与 `phy_export/channel_shanks.npy` 自动写出；[`sort_silicon_probe.py`](sort_silicon_probe.py) 同步新增 `--detect-sign` 与 `channel_shanks.npy` 自动写出；两脚本 `_si_numpy1_from_samples_compat()` 同步覆盖 `NpzSortingExtractor.write_sorting`（修复 SI `0.105` + NumPy `1.26.4` 运行 MS5 写入 `firings.npz` 的 `stable=True` 报错）。
 - **端到端双向极性实测**：构造 16 通道（4 四极管）混合负向（T0/T2）与倒置正向（T1/T3）脉冲，运行 `sort_continuous_tetrode.py --sorter mountainsort5 --detect-sign 0` 与 `sort_silicon_probe.py --sorter mountainsort5 --detect-sign 0`，`phylib.io.model.load_model` 校验全部通过（精确检出全部 4 个 shank `0..3` 与 `channel_shanks.npy`）；10 份未改动脚本 SHA-256 100% 不变；重建 `invivo_ephys_preprocessing.zip`（`testzip() == None`）并推送至 GitHub `origin/main`。
+
+---
+
+## 第三十四阶段：连续宽频分选脚本深度审计、关键 Bug 修复与官方全参数扩展 (`v1.1.0`, 2026-12-02)
+
+### 1. 审计发现与根因定位
+对 [`sort_continuous_tetrode.py`](sort_continuous_tetrode.py) 与 [`sort_silicon_probe.py`](sort_silicon_probe.py) 进行逐行源码与 SpikeInterface `0.105.4` API 核验，定位并修复以下关键隐患：
+1. **`cluster_group.tsv` ID 错位风险**：`sexp.export_to_phy()` 会剔除空单元并将 Phy `cluster_id` 重编号为 `0..K-1`（映射保存在 `cluster_si_unit_ids.tsv`），而两脚本此前直接将原始 `uid` 写入 `cluster_group.tsv`，在 MS5（1-based）或分组排序下会导致 `cluster_group.tsv` 与 `spike_clusters.npy` 错位。现改为读取 `cluster_si_unit_ids.tsv` 严格按 0-based `cluster_id` 写出，并生成合并质控与模板指标的 `sorting_summary_table.tsv`。
+2. **`sort_continuous_tetrode.py` Kilosort 4 双重 CAR 与 NumPy 1.x 护栏缺失**：Stage 3 已执行 `si.common_reference`，而 `ks4_params` 未设置 `"do_CAR": False`；且未包裹 `_si_numpy1_from_samples_compat()`。现已同步补齐。
+3. **`read_binary` 微伏标定 (`offset_to_uV=0.0`)**：实测验证 SpikeInterface `read_binary` 仅传 `gain_to_uV` 时 `has_scaleable_traces()` 仍为 `False`，必须同时传入 `offset_to_uV=0.0`，否则 `template_metrics` 会因 `return_in_uV=True` 报错。
+4. **越界脉冲、零单元与 Windows memmap 句柄安全**：新增 `si.remove_excess_spikes(sorting, rec_pre)`、可选 `si.remove_duplicated_spikes`、零单元安全退出分支、`use_relative_path=bool(copy_binary)`，以及导出后 `phylib.io.model.load_model` 验真（`finally: model.close()` 释放 Windows 句柄）。
+
+### 2. 官方可选 CLI 参数扩展
+两脚本同步新增完整官方分组参数：
+- **输入与并行**：`--stream-id`、`--binary-dtype`、`--gain-to-uv`、`--start-sec`、`--end-sec`、`--n-jobs`、`--chunk-duration`（`si.set_global_job_kwargs`），以及 `sort_continuous_tetrode.py` 新增 `--probe-file`。
+- **预处理**：`--freq-min`/`--freq-max`、`--notch-freq`/`--notch-q`（`si.notch_filter`）、`--apply-phase-shift`（`si.phase_shift`）、`--skip-bad-channel-detection`、`--remove-channels`、`--car-mode`/`--car-operator`、`--cache-preprocessed`。
+- **分选引擎**：KS4（`--ks4-th-universal`、`--ks4-th-learned`、`--ks4-batch-size`、`--ks4-dmin`、`--ks4-artifact-threshold`、`--ks4-templates-from-data`）、MS5（`--ms5-detect-time-radius-ms`、`--ms5-npca-per-channel`、`--ms5-npca-per-subdivision`、`--ms5-scheme3-block-duration-sec`）、TDC2（统一 `--tdc2-peak-sign` 自动映射、`--tdc2-n-peaks-per-channel`、`--tdc2-min-firing-rate`）。
+- **后处理与导出**：新增 `template_similarity`、`template_metrics`、`correlograms` 官方扩展，以及 `--remove-duplicated-spikes`、`--duplicate-censored-ms`、`--max-spikes-per-unit`、`--qc-*` 阈值、`--no-apply-auto-groups`、`--no-copy-binary`、`--no-waveforms`。
+
+### 3. 全面验证与归档推送
+- **语法与 AST 检查**：两脚本 `py_compile` 与 `--help` 通过；全部 12 份 `.py` 零裸 `except:`；10 份未改动同级脚本 SHA-256 校验和 100% 不变。
+- **三组端到端合成测试**：
+  - Test A（`sort_continuous_tetrode.py` + MS5 `--detect-sign 0 --notch-freq 50 --skip-bad-channel-detection --cache-preprocessed --remove-duplicated-spikes --gain-to-uv 0.195`）：通过（`3` units, `1,339` spikes，`cluster_group.tsv` 0-based 对齐，`channel_shanks.npy` 为 `[0,0,0,0,1,1,1,1]`，`similar_templates.npy` 与 `cluster_peak_to_trough_duration.tsv` 齐全，相对路径 `dat_path` 与 `phylib` 验真通过）。
+  - Test B（`sort_continuous_tetrode.py` + TDC2 `--car-mode none --skip-bad-channel-detection --no-copy-binary --no-apply-auto-groups --start-sec 0 --end-sec 10`）：通过（`2` units，全为 `unsorted`，无 `recording.dat`；同时确认 SI `0.105.4` `tridesclous2` `MatchedFilteringPeakDetector` 要求负向原型，正相/倒置脉冲应使用 MS5 `--detect-sign 0` 或 KS4）。
+  - Test C（`sort_silicon_probe.py` + TDC2 `--remove-channels 0 --skip-bad-channel-detection --start-sec 0 --end-sec 12 --gain-to-uv 0.195`）：通过（`6` units，`15` 通道，`phylib` 验真通过）。
+- 同步更新 `README.md`、`README_CN.md`、`CHANGELOG.md`（`v1.1.0`），重建 `invivo_ephys_preprocessing.zip`（`testzip() == None`）并推送至 GitHub `origin/main`。
+

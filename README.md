@@ -186,37 +186,72 @@ python sort_silicon_probe.py `
 
 ### Complete Parameter Reference (`sort_silicon_probe.py`)
 
+#### Data Input, Runtime & Probe Geometry
 | Flag | Default | Choices / Type | Description |
 | :--- | :--- | :--- | :--- |
 | `--data-path` | Required | `str` | Path to raw continuous recording file or folder. |
-| `--output-dir` | `./silicon_sorted_results` | `str` | Output directory for `phy_export/`, `sorting_analyzer/`, and `sorting_metadata.json`. |
+| `--output-dir` | `./silicon_sorted_results` | `str` | Output directory for `phy_export/`, `sorting_analyzer/`, `sorting_summary_table.tsv`, and `sorting_metadata.json`. |
 | `--data-format` | `auto` | `str` | Format: `auto`, `spikeglx`, `openephys`, `intan_rhd`, `intan_rhs`, `plexon`, `plexon2`, `neuralynx`, `binary`, `binary_folder`. |
 | `--n-channels` | `None` | `int` | Channel count (required only when `--data-format binary`). |
+| `--sampling-frequency` | `None` | `float` | Sampling rate in Hz (required only when `--data-format binary`). |
+| `--stream-id` | `None` | `str` | Stream identifier for multi-stream recordings (e.g., Intan `'0'`, SpikeGLX `'imec0.ap'`). |
+| `--binary-dtype` | `int16` | `str` | Sample dtype for raw binary files (`int16`, `uint16`, `float32`, etc.). |
+| `--gain-to-uv` | `None` | `float` | Microvolt scaling factor for raw binary files (automatically sets `offset_to_uV=0.0` so `template_metrics` run in $\mu\text{V}$). |
+| `--start-sec` / `--end-sec` | `None` | `float` | Optional sub-range time slice (seconds) via `rec.frame_slice(...)`. |
+| `--n-jobs` | `1` | `int` | Parallel worker count for `si.set_global_job_kwargs` (`-1` uses all CPU cores). |
+| `--chunk-duration` | `1s` | `str` | Chunk size for SpikeInterface parallel execution. |
 | `--probe-type` | `linear` | `linear`, `staggered` | Built-in 2D silicon probe contact geometry. |
 | `--probe-pitch` | `20.0` | `float` | Vertical inter-contact spacing ($\mu\text{m}$). |
 | `--probe-file` | `None` | `str` | Optional custom ProbeInterface `.json` or `.prb` probe file (overrides `--probe-type`). |
+
+#### Preprocessing & Sorter Parameters
+| Flag | Default | Choices / Type | Description |
+| :--- | :--- | :--- | :--- |
+| `--freq-min` / `--freq-max` | `300.0` / `6000.0` | `float` | Bandpass filter cutoffs (Hz) for `si.bandpass_filter`. |
+| `--notch-freq` / `--notch-q` | `None` / `30.0` | `float` | Optional line-noise notch filter (e.g., `50` or `60` Hz) via `si.notch_filter`. |
+| `--apply-phase-shift` | `False` | flag | Apply `si.phase_shift` ADC inter-sample skew correction when `inter_sample_shift` is present. |
+| `--skip-bad-channel-detection` | `False` | flag | Disable automatic `si.detect_bad_channels` screening. |
+| `--remove-channels` | `None` | `str` | Comma-separated channel IDs or 0-based indices to drop before referencing. |
+| `--car-mode` | `global` | `global`, `local`, `none` | Common referencing mode via `si.common_reference`. |
+| `--car-operator` | `median` | `median`, `average` | Common referencing operator. |
+| `--cache-preprocessed` | `False` | flag | Save preprocessed recording to `preprocessed_cache/` before sorting (recommended for multi-hour recordings). |
 | `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | Spike sorting engine. |
 | `--nblocks` | `1` | `int` | Kilosort 4 drift blocks (`1` = rigid drift, `5` = non-rigid drift). |
-| `--sampling-frequency` | `None` | `float` | Sampling rate in Hz (required only when `--data-format binary`). |
+| `--ks4-th-universal` / `--ks4-th-learned` | `9.0` / `8.0` | `float` | Kilosort 4 universal and learned template detection thresholds. |
+| `--ks4-batch-size` | `60000` | `int` | Kilosort 4 samples per batch. |
+| `--ks4-dmin` / `--ks4-artifact-threshold` | `None` | `float` | Optional Kilosort 4 vertical template spacing ($\mu\text{m}$) and artifact clipping threshold. |
+| `--ks4-templates-from-data` | `True` | `--ks4-templates-from-data` / `--no-ks4-templates-from-data` | Estimate Kilosort 4 universal templates from data (`True` on silicon probes). |
 | `--ms5-scheme` | `2` | `1`, `2`, `3` | MountainSort 5 scheme (`1` all-events, `2` classifier training, `3` block drift). |
-| `--detect-sign` | `-1` | `-1`, `0`, `1` | MountainSort 5 spike detection polarity (`-1` negative troughs, `0` bidirectional negative + positive/inverted, `1` positive peaks). |
+| `--detect-sign` | `-1` | `-1`, `0`, `1` | Spike detection polarity for MS5/TDC2 (`-1` negative troughs, `0` bidirectional negative + positive/inverted, `1` positive peaks). |
 | `--detect-threshold` | `None` | `float` | Detection threshold in MAD sigmas (auto-resolves to `5.5` for MS5 and `5.0` for TDC2). |
-| `--tdc2-peak-sign` | `neg` | `neg`, `pos`, `both` | Tridesclous 2 peak detection polarity. |
+| `--ms5-detect-time-radius-ms` | `0.5` | `float` | MountainSort 5 temporal deduplication radius (ms). |
+| `--ms5-npca-per-channel` / `--ms5-npca-per-subdivision` | `3` / `10` | `int` | MountainSort 5 PCA dimensionality per channel and per IsoSplit subdivision. |
+| `--ms5-scheme3-block-duration-sec` | `1800` | `int` | MountainSort 5 Scheme 3 block duration (seconds). |
+| `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | Explicit Tridesclous 2 peak polarity override (auto-mapped from `--detect-sign` if omitted). |
 | `--tdc2-motion-correction` | `False` | flag | Enable Tridesclous 2 built-in DREDge motion correction (uses `rec_clean` + TDC2 internal preprocessing). |
 | `--tdc2-motion-preset` | `dredge_fast` | `str` | Motion correction preset when `--tdc2-motion-correction` is enabled. |
 | `--tdc2-n-peaks-per-channel` | `5000` | `int` | Tridesclous 2 maximum peaks sampled per channel for SVD/clustering. |
 | `--tdc2-min-firing-rate` | `0.1` | `float` | Tridesclous 2 minimum unit firing rate (Hz). |
 
-**Internal Sorter Defaults**:
-- **Kilosort 4**: `nblocks=args.nblocks`, `batch_size=60000`, `Th_universal=9`, `Th_learned=8`, `do_CAR=False` (global CMR already applied).
-- **MountainSort 5**: `scheme=args.ms5_scheme`, `detect_threshold=5.5`, `detect_sign=-1`, `detect_time_radius_msec=0.5`, `filter=False`.
-- **Tridesclous 2**: `detection_radius_um=max(pitch*2.5, 60.0)`, `features_radius_um=max(pitch*2.0, 50.0)`, `template_radius_um=max(pitch*3.0, 80.0)`, `n_svd_components_per_channel=5`, `n_pca_features=6`, `template_sparsify_threshold=1.5`, `save_array=False`.
+#### Post-Processing, Quality Curation & Phy Export
+| Flag | Default | Choices / Type | Description |
+| :--- | :--- | :--- | :--- |
+| `--remove-duplicated-spikes` | `False` | flag | Run official `si.remove_duplicated_spikes` (`method="keep_first"`) after sorting. |
+| `--duplicate-censored-ms` | `0.3` | `float` | Censored refractory window (ms) for `--remove-duplicated-spikes`. |
+| `--max-spikes-per-unit` | `300` | `int` | Max sampled spikes per unit for `random_spikes` / waveforms / PCs. |
+| `--qc-max-isi` / `--qc-max-amp-cutoff` | `0.5` / `0.1` | `float` | Auto-QC upper bounds for `good` single units. |
+| `--qc-min-presence` / `--qc-min-snr` | `0.8` / `2.0` | `float` | Auto-QC lower bounds for `good` single units. |
+| `--no-apply-auto-groups` | `False` | flag | Leave Phy `cluster_group.tsv` initialized as `unsorted` while preserving QC labels in `curation_report.csv` and `sorting_summary_table.tsv`. |
+| `--no-copy-binary` | `False` | flag | Skip copying `recording.dat` into `phy_export/` (saves disk space on multi-hour recordings). |
+| `--no-waveforms` | `False` | flag | Skip exporting `_phy_spikes_subset.*` raw waveform overlays. |
+
+> **Note on Positive / Inverted Spikes**: Use **MountainSort 5 (`--detect-sign 0`)** or **Kilosort 4** when inverted/positive waveforms are expected. In SpikeInterface `0.105.4`, `tridesclous2`'s `MatchedFilteringPeakDetector` asserts a negative prototype peak (`prototype[nbefore] < 0`) and is best used with `--detect-sign -1`.
 
 ---
 
 ## 5. Continuous Microwire Tetrode Sorting (`sort_continuous_tetrode.py`)
 
-Groups every 4 channels into an independent `shank_id` (`0..N/4-1`) separated by `--inter-tetrode-spacing` ($300\,\mu\text{m}$), enforces `nblocks=0` and `templates_from_data=False` (`wTEMP.npz`) for Kilosort 4, and runs MountainSort 5 / Tridesclous 2 via `si.run_sorter_by_property(..., grouping_property="group")` so distinct tetrodes never cross-contaminate.
+Groups every 4 channels into an independent `shank_id` (`0..N/4-1`) separated by `--inter-tetrode-spacing` ($300\,\mu\text{m}$), enforces `nblocks=0`, `do_CAR=False`, and `templates_from_data=False` (`wTEMP.npz`) for Kilosort 4, and runs MountainSort 5 / Tridesclous 2 via `si.run_sorter_by_property(..., grouping_property="group")` so distinct tetrodes never cross-contaminate.
 
 ### Complete Execution Commands
 
@@ -232,13 +267,15 @@ python sort_continuous_tetrode.py `
   --sorter kilosort4 `
   --sampling-frequency 40000.0
 
-# MountainSort 5 (by tetrode group, Scheme 1 / 2 / 3)
+# MountainSort 5 (by tetrode group, bidirectional detection, cached preprocessing)
 python sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ms5" `
   --data-format plexon `
   --sorter mountainsort5 `
-  --ms5-scheme 1
+  --ms5-scheme 1 `
+  --detect-sign 0 `
+  --cache-preprocessed
 
 # Tridesclous 2 (by tetrode group, CPU SVD + Peeler)
 python sort_continuous_tetrode.py `
@@ -250,22 +287,22 @@ python sort_continuous_tetrode.py `
 
 ### Complete Parameter Reference (`sort_continuous_tetrode.py`)
 
+`sort_continuous_tetrode.py` shares the exact same Data Input/Runtime, Preprocessing (`--freq-min`/`--freq-max`, `--notch-freq`, `--apply-phase-shift`, `--skip-bad-channel-detection`, `--remove-channels`, `--car-mode`/`--car-operator`, `--cache-preprocessed`), Sorter (KS4/MS5/TDC2), and Post-Processing/QC/Phy Export flags listed in Section 4, with the following tetrode-specific geometry and defaults:
+
 | Flag | Default | Choices / Type | Description |
 | :--- | :--- | :--- | :--- |
-| `--data-path` | Required | `str` | Path to raw continuous recording file or folder. |
-| `--output-dir` | `./continuous_tetrode_results` | `str` | Output directory for `phy_export/`, `sorting_analyzer/`, and `sorting_metadata.json`. |
-| `--data-format` | `auto` | `str` | Format: `auto`, `spikeglx`, `openephys`, `intan_rhd`, `intan_rhs`, `plexon`, `plexon2`, `neuralynx`, `binary`, `binary_folder`. |
-| `--n-channels` | `None` | `int` | Total channels (must be divisible by 4; required if `--data-format binary`). |
+| `--output-dir` | `./continuous_tetrode_results` | `str` | Output directory for `phy_export/`, `sorting_analyzer/`, `sorting_summary_table.tsv`, and `sorting_metadata.json`. |
+| `--n-channels` | `None` | `int` | Total channels (must be divisible by 4 unless `--probe-file` is given; required if `--data-format binary`). |
 | `--probe-pitch` | `25.0` | `float` | Intra-tetrode contact pitch ($\mu\text{m}$). |
 | `--inter-tetrode-spacing` | `300.0` | `float` | Spatial separation between distinct tetrode shanks ($\mu\text{m}$). |
-| `--sorter` | `kilosort4` | `kilosort4`, `mountainsort5`, `tridesclous2` | Spike sorting engine. |
+| `--probe-file` | `None` | `str` | Optional custom ProbeInterface `.json` or `.prb` file overriding default 4-wire tetrode layout. |
 | `--ms5-scheme` | `1` | `1`, `2`, `3` | MountainSort 5 scheme (`1` exact un-subsampled clustering recommended for tetrodes, `2` classifier, `3` block drift). |
-| `--detect-sign` | `-1` | `-1`, `0`, `1` | Spike detection polarity for MS5/TDC2 (`-1` negative troughs, `0` bidirectional negative + positive/inverted spikes, `1` positive peaks). |
-| `--detect-threshold` | `None` | `float` | Detection threshold in MAD sigmas (auto-resolves to `5.5` for MS5 and `5.0` for TDC2). |
+| `--ks4-templates-from-data` | `False` | `--ks4-templates-from-data` / `--no-ks4-templates-from-data` | Estimate Kilosort 4 templates from data (`False` uses built-in `wTEMP.npz` universal templates to avoid 2D convolution crashes across discrete tetrode gaps). |
 | `--tdc2-peak-sign` | `None` | `neg`, `pos`, `both` | Explicit Tridesclous 2 peak polarity override (auto-mapped from `--detect-sign` if omitted). |
-| `--sampling-frequency` | `None` | `float` | Sampling rate in Hz (required only if `--data-format binary`). |
+| `--tdc2-n-peaks-per-channel` | `5000` | `int` | Tridesclous 2 maximum peaks sampled per channel for clustering. |
+| `--tdc2-min-firing-rate` | `0.1` | `float` | Tridesclous 2 minimum unit firing rate (Hz). |
 
-> **Phy Shank Column (`sh`)**: `sort_continuous_tetrode.py` and `sort_silicon_probe.py` automatically export `channel_shanks.npy` alongside `export_to_phy` so Phy's `ClusterView` displays exact tetrode/shank IDs (`0..N-1`) and restricts `close_channels` per shank. Note: Phy sorts `ch` lexicographically as strings (`'60' < '7'`); sort by `depth` for numerical electrode order.
+> **Phy Shank Column (`sh`) & 0-Based Cluster IDs**: `sort_continuous_tetrode.py` and `sort_silicon_probe.py` align `cluster_group.tsv` strictly to Phy's 0-based `cluster_id` (`0..K-1` via `cluster_si_unit_ids.tsv`), export `channel_shanks.npy`, compute `template_similarity` + `template_metrics` + `correlograms`, set portable relative `dat_path` when `copy_binary=True`, and validate the exported directory with `phylib.io.model.load_model`. Note: Phy sorts `ch` lexicographically as strings (`'60' < '7'`); sort by `depth` for numerical electrode order.
 
 ---
 

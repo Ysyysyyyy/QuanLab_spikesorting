@@ -3,6 +3,20 @@
 All notable changes to the **In-Vivo Electrophysiology Suite** are documented in this file.
 For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`SCRIPT_ITERATION_HISTORY.md`](SCRIPT_ITERATION_HISTORY.md).
 
+## [1.1.0] - 2026-12-02
+
+### Added
+- **Official Continuous Pipeline CLI Expansion (`sort_continuous_tetrode.py` & `sort_silicon_probe.py`)**:
+  - **Data Input & Runtime**: Added `--stream-id`, `--binary-dtype`, `--gain-to-uv` (with `offset_to_uV=0.0`), `--start-sec`, `--end-sec`, `--n-jobs`, `--chunk-duration` (`si.set_global_job_kwargs`), and `--probe-file` on `sort_continuous_tetrode.py`.
+  - **Preprocessing**: Added `--freq-min`, `--freq-max`, `--notch-freq`, `--notch-q`, `--apply-phase-shift`, `--skip-bad-channel-detection`, `--remove-channels`, `--car-mode`, `--car-operator`, and `--cache-preprocessed`.
+  - **Sorter Controls**: Exposed KS4 (`--ks4-th-universal`, `--ks4-th-learned`, `--ks4-batch-size`, `--ks4-dmin`, `--ks4-artifact-threshold`, `--ks4-templates-from-data`), MS5 (`--ms5-detect-time-radius-ms`, `--ms5-npca-per-channel`, `--ms5-npca-per-subdivision`, `--ms5-scheme3-block-duration-sec`), and unified TDC2 (`--tdc2-peak-sign` auto-mapped from `--detect-sign`, `--tdc2-n-peaks-per-channel`, `--tdc2-min-firing-rate`).
+  - **Post-Processing, QC & Phy Export**: Added `template_similarity`, `template_metrics`, `correlograms`, `sorting_summary_table.tsv`, `--remove-duplicated-spikes`, `--duplicate-censored-ms`, `--max-spikes-per-unit`, `--qc-max-isi`, `--qc-max-amp-cutoff`, `--qc-min-presence`, `--qc-min-snr`, `--no-apply-auto-groups`, `--no-copy-binary`, `--no-waveforms`, portable `use_relative_path` in `params.py`, and automatic `phylib.io.model.load_model` verification.
+
+### Fixed
+- **0-Based Phy `cluster_group.tsv` Alignment**: Both continuous scripts now resolve `cluster_si_unit_ids.tsv` written by `export_to_phy` so `cluster_group.tsv` uses exact 0-based Phy `cluster_id`s (`0..K-1`) even when sorters emit 1-based or non-contiguous unit IDs.
+- **Double-CAR & NumPy 1.x Guard for Kilosort 4**: Added `"do_CAR": False` to `sort_continuous_tetrode.py` KS4 parameters (preventing double common referencing after Stage 3) and wrapped `si.run_sorter("kilosort4", ...)` in `_si_numpy1_from_samples_compat()`.
+- **Spike Bounds & Zero-Unit Safety**: Added `si.remove_excess_spikes(sorting, rec_pre)` and clean early return with `sorting_metadata.json` when 0 units are detected.
+
 ## [1.0.1] - 2026-12-02
 
 ### Added
