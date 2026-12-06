@@ -31,7 +31,10 @@ jobs:
           test -f CHANGELOG.md
           test -f CONTRIBUTING.md
           test -f .env.example
+          test -f docker/Dockerfile
           test -f docker/docker-compose.yml
+          test -f env/env-core.yml
+          test -f env/env-phy.yml
           test -f docs/SCRIPT_ITERATION_HISTORY.md
 
       - name: Compile-check all Python files

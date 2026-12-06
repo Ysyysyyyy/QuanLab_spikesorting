@@ -14,7 +14,8 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 - **Continuous Preprocessing, Sorter & Post-Processing Upgrades**:
   - Added `highpass`/`bandpass` selection, `destripe` (IBL spatial destriping), `detect_and_remove_artifacts` (`saturation`/`envelope` + `artifact_method_kwargs`), and `max_bad_channel_fraction` circuit breaker (`allow_high_bad_fraction`).
   - Added official `spykingcircus2` and `lupin` continuous sorters, `amplitude_scalings`, `l1` template similarity, and `remove_redundant_units` post-processing.
-- **Agent-Agnostic Documentation & Split Envs**: Added `AGENTS.md`, `CLAUDE.md`, `docs/adr/0001..0004.md`, `env/env-core.yml`, `env/env-phy.yml`, and `tests/` (`pytest`).
+- **Agent-Agnostic Documentation & Split Envs**: Added `AGENTS.md`, `CLAUDE.md`, `docs/adr/0001..0004.md`, `env/env-core.yml`, `env/env-phy.yml`, `docker/Dockerfile` (headless CPU/GPU compute image + Compose `runner` profile), comprehensive multi-env / `uv` / `conda-pack` / Apptainer / NAS 4-root deployment guides in `README.md` & `README_CN.md`, and `tests/` (`pytest`).
+- **SHA-1 Git Migration & Lightweight CI**: Migrated repository object format from SHA-256 to SHA-1, restored `actions/checkout@v4` in `.github/workflows/ci.yml`, and made `spikeinterface` imports lazy across `neuroflow_ephys.__init__` and `core/compat.py`.
 
 ### Changed
 - Preserved all 5 legacy snippet/MClust engines (`src/neuroflow_ephys/engines/*.py`) and Phy plugin (`plugins/invivo_tetrode_plugins.py`) bit-for-bit via Strangler-Fig adapters and thin `scripts/` CLI wrappers.

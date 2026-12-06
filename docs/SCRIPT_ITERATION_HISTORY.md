@@ -2212,5 +2212,6 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 - 连续管线新增 `highpass`/`bandpass`、`destripe`、`detect_and_remove_artifacts`（`saturation`/`envelope` + `artifact_method_kwargs`）、`max_bad_channel_fraction` 熔断器、官方 `spykingcircus2` 与 `lupin` 分选器、`amplitude_scalings`、`l1` 模板相似度及 `remove_redundant_units`。
 - 5 套切片/MClust 引擎（`src/neuroflow_ephys/engines/*.py`）与 Phy 插件（`plugins/invivo_tetrode_plugins.py`）通过绞杀者模式（Strangler-Fig）保持 SHA-256 逐字节不变。
 - 新增 `AGENTS.md`、`CLAUDE.md`、`docs/adr/0001..0004.md` 与 `tests/`（覆盖配置路径、SQLModel 目录库及 `mountainsort5` / `spykingcircus2` / `lupin` / `destripe` / `artifact` / 熔断器端到端 `pytest` 测试）。
+- **SHA-1 仓库迁移与容器/NAS 部署文档补全**：完成本地与 GitHub 仓库无损 SHA-256 → SHA-1 转换，恢复 `.github/workflows/ci.yml` 的 `actions/checkout@v4` 并实现 `spikeinterface` 懒加载；新增 `docker/Dockerfile` 与 `docker-compose.yml` 可选 `runner` profile，修正 `README.md`/`README_CN.md` 全部 `scripts/` 路径并补全 Conda 单/双环境、`uv`/`conda-pack`、Docker/Apptainer 与 NAS 四根目录离线迁移指南及真实数据验收清单。
 
 

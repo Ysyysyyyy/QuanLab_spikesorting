@@ -77,7 +77,9 @@ in_vivo_ephys_suite/
 ├── scripts/                               # 向后兼容的 CLI 薄封装与 Phy 辅助工具
 ├── plugins/invivo_tetrode_plugins.py      # Phy 2.1.0 插件：9 大全参数再分选引擎 + 动态指标
 ├── recipes/                               # 标准 YAML 配方（四极管、硅探针、切片、MClust）
-├── docker/docker-compose.yml              # 可选 DataJoint MySQL 8.0 容器编排
+├── docker/                                # 无头计算 Dockerfile 与 DataJoint MySQL 8.0 编排
+│   ├── Dockerfile                         # CPU/GPU nf-ephys 批处理分选镜像
+│   └── docker-compose.yml                 # DataJoint MySQL 8.0 (`db`) + 可选 `runner` 服务
 ├── env/                                   # 拆分环境定义（env-core.yml, env-phy.yml）
 ├── tests/                                 # Pytest 测试集（配置路径、目录库、慢速端到端）
 ├── docs/                                  # SCRIPT_ITERATION_HISTORY.md + docs/adr/0001..0004.md
@@ -112,39 +114,143 @@ in_vivo_ephys_suite/
 
 ---
 
-## 3. 安装部署与依赖版本兼容策略
+## 3. 安装部署、多环境打包、Docker 容器与 NAS 存储指南
 
-### Conda 一键创建环境（推荐）
+请根据工作站或集群条件选择部署方式。以下所有方式均提供统一的 `nf-ephys` 命令及向后兼容的 `python scripts/<脚本名>.py` 封装。
+
+### 方案 A — Conda 单环境一键安装（`environment.yml`，桌面端最快上手）
 
 ```bash
+git clone https://github.com/Ysyysyyyy/QuanLab_spikesorting.git
+cd QuanLab_spikesorting
 conda env create -f environment.yml
 conda activate neurobiology_workflow
-pip install -e .
+pip install -e . --no-deps --no-build-isolation
+nf-ephys install-plugins
 ```
 
-亦提供拆分环境定义：[`env/env-core.yml`](env/env-core.yml) 与 [`env/env-phy.yml`](env/env-phy.yml)。
+### 方案 B — Conda / Mamba 双环境拆分（长期维护推荐）
 
-### NAS 存储接入与 `nf-ephys` 快速命令
-
-将 `.env.example` 复制为 `.env` 并配置四根目录（`EPHYS_DATA_ROOT`、`EPHYS_OUTPUT_ROOT`、`EPHYS_SCRATCH_ROOT`、`EPHYS_CATALOG_DB`）后，即可使用标准配方或管理本地 SQLite 目录库：
+将现代计算环境（`ephys-core`：NumPy 2.x、SpikeInterface ≥ 0.106、Kilosort 4、NWB、Pynapple、DataJoint）与受 PyQt5 约束的交互界面环境（`ephys-phy`：NumPy < 2.0、Phy 2.1、`phylib`、`umap-learn`、`hdbscan`）彻底隔离，避免 GUI 依赖拖累分选算法升级：
 
 ```bash
-nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=recording.rhd --set export.output_dir=out/session01
-nf-ephys catalog list
-nf-ephys catalog sync-phy --run-id <RUN_ID> --phy-dir out/session01/phy_export
-nf-ephys catalog rebuild
+# 1. 计算与脉冲分选环境
+conda env create -f env/env-core.yml   # 或 mamba env create -f env/env-core.yml
+conda activate ephys-core
+pip install -e . --no-deps --no-build-isolation
+
+# 2. Phy 2.1 人工核验 GUI 环境
+conda env create -f env/env-phy.yml
+conda activate ephys-phy
+python scripts/install_phy_plugins.py
 ```
 
-如需启用可选的 DataJoint + MySQL 8.0 关系型编排，可执行 `docker compose -f docker/docker-compose.yml up -d`。
-
-### Pip 安装步骤（Python 3.10–3.11）
+跨环境标准协同流程：
 
 ```bash
-conda create -n neurobiology_workflow python=3.11 -y
-conda activate neurobiology_workflow
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
+# 在 ephys-core 中执行分选
+conda activate ephys-core
+nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=sub-M01/ses-01/rec.rhd --set export.output_dir=sub-M01/ses-01/ms5
+
+# 在 ephys-phy 中打开 Phy 核验（自动读取 phy_export/params.py 中的便携相对路径 dat_path）
+conda activate ephys-phy
+python scripts/launch_phy.py "<EPHYS_OUTPUT_ROOT>/sub-M01/ses-01/ms5/phy_export/params.py"
+
+# 核验完成后在 ephys-core 中回写 SQLModel 目录库
+conda activate ephys-core
+nf-ephys catalog sync-phy --run-id <RUN_ID> --phy-dir "<EPHYS_OUTPUT_ROOT>/sub-M01/ses-01/ms5/phy_export"
 ```
+
+### 方案 C — `pip` / `uv` 轻量虚拟环境与离线 `conda-pack` 迁移
+
+[`pyproject.toml`](pyproject.toml) 按功能拆分了可选依赖组：`[catalog]`、`[datajoint]`、`[ks4]`、`[nwb]`、`[bci]`、`[phy]` 与 `[dev]`。使用 [`uv`](https://docs.astral.sh/uv/) 可快速构建虚拟环境：
+
+```bash
+uv venv --python 3.11 .venv
+# Linux/macOS: source .venv/bin/activate  |  Windows PowerShell: .venv\Scripts\Activate.ps1
+uv pip install torch --index-url https://download.pytorch.org/whl/cu121
+uv pip install -e ".[catalog,ks4,nwb,bci,phy]"
+```
+
+若实验室工作站**完全断网**，可在联网机器用 `conda-pack` 整包打包迁移：
+
+```bash
+conda install -c conda-forge conda-pack -y
+conda pack -n ephys-core -o ephys-core.tar.gz
+# 拷贝至离线实验室工作站后解压激活：
+mkdir -p ephys-core && tar -xzf ephys-core.tar.gz -C ephys-core
+./ephys-core/bin/conda-unpack
+```
+
+### 方案 D — Docker / Docker Compose 与集群 Apptainer/Singularity
+
+[`docker/Dockerfile`](docker/Dockerfile) 用于构建无头（Headless）CPU/GPU 批处理分选镜像（`nf-ephys`），[`docker/docker-compose.yml`](docker/docker-compose.yml) 提供 DataJoint MySQL 8.0 服务（`db`）以及可选 `runner` 服务。
+
+> [!NOTE]
+> Phy 2.1 Qt5 图形界面仍在宿主机（`ephys-phy`）运行；容器导出的 `phy_export/params.py` 使用便携相对路径 `dat_path`，宿主机可直接打开。`docker/Dockerfile` 已完成本地语法核验，因当前开发机未安装 Docker，待在已安装 Docker 的主机上执行首次 `docker build` 实测。
+
+```bash
+# 1. 仅启动 DataJoint MySQL 8.0（默认服务）
+docker compose -f docker/docker-compose.yml up -d
+
+# 2. 构建并运行 CPU 无头分选容器
+docker build -t neuroflow-ephys:cpu -f docker/Dockerfile .
+docker run --rm \
+  -v /mnt/nas/raw_ephys:/data/raw:ro \
+  -v /mnt/nas/sorted_ephys:/data/sorted \
+  -v /nvme/scratch:/data/scratch \
+  -v /local/nf_catalog:/data/catalog \
+  neuroflow-ephys:cpu run recipes/continuous_tetrode_ms5.yaml \
+  --set input.data_path=sub-M01/ses-01/rec.rhd \
+  --set export.output_dir=sub-M01/ses-01/ms5
+
+# 3. 构建并运行 NVIDIA GPU 镜像（支持 Kilosort 4）
+docker build -t neuroflow-ephys:gpu -f docker/Dockerfile \
+  --build-arg BASE_IMAGE=pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime \
+  --build-arg INSTALL_EXTRAS=catalog,ks4,nwb,bci .
+docker run --rm --gpus all \
+  -v /mnt/nas/raw_ephys:/data/raw:ro \
+  -v /mnt/nas/sorted_ephys:/data/sorted \
+  -v /nvme/scratch:/data/scratch \
+  -v /local/nf_catalog:/data/catalog \
+  neuroflow-ephys:gpu run recipes/continuous_silicon_ks4.yaml \
+  --set input.data_path=sub-M01/ses-01/ap.bin \
+  --set export.output_dir=sub-M01/ses-01/ks4
+
+# 4. 或通过 Compose runner profile 联动 MySQL 8.0 运行
+docker compose -f docker/docker-compose.yml --profile runner run --rm runner \
+  run recipes/continuous_tetrode_ms5.yaml \
+  --set input.data_path=sub-M01/ses-01/rec.rhd \
+  --set export.output_dir=sub-M01/ses-01/ms5
+
+# 5. 超算 / 课题组集群（无 Docker 守护进程时转 Apptainer / Singularity）
+apptainer build neuroflow_ephys.sif docker-daemon://neuroflow-ephys:gpu
+apptainer exec --nv \
+  --bind /mnt/nas/raw:/data/raw:ro,/mnt/nas/sorted:/data/sorted,/nvme/scratch:/data/scratch \
+  neuroflow_ephys.sif nf-ephys run recipes/continuous_silicon_ks4.yaml
+```
+
+### NAS 四根目录存储、离线远程工作流与回实验室验收清单
+
+将 [`.env.example`](.env.example) 复制为 `.env`（已被 `.gitignore` 忽略），按主机路径配置四根目录：
+
+| 变量名 | 职责 | 推荐落盘位置 |
+| :--- | :--- | :--- |
+| `EPHYS_DATA_ROOT` | 只读原始记录目录 | 实验室 NAS SMB/NFS（Windows：`Z:\raw_ephys` 或 `\\NAS\share\raw_ephys`；Linux：`/mnt/nas/raw_ephys`） |
+| `EPHYS_OUTPUT_ROOT` | 归档 `phy_export/`、`sorting_analyzer/`、`run_manifest.json` | 实验室 NAS 或工作站归档盘（`Y:\sorted_ephys` / `/mnt/nas/sorted_ephys`） |
+| `EPHYS_SCRATCH_ROOT` | 高 IOPS `preprocessed_cache/` 与分选临时目录 | **必须放在本地 NVMe SSD**（严禁跨网 SMB 读写内存映射） |
+| `EPHYS_CATALOG_DB` | 本地 SQLite 元数据目录库 | **必须放在本地 SSD**（严禁放 SMB/NAS，防止文件锁损坏） |
+| `DJ_HOST`, `DJ_PORT`, `DJ_USER`, `DJ_PASS`, `DATABASE_PREFIX` | 可选 DataJoint MySQL 8.0 连接参数 | 默认 `127.0.0.1:3306`、前缀 `nf_` |
+
+- **离线 / 不在实验室时的本地工作流**：将 `.env` 指向本地目录（`./data_raw`、`./data_sorted`、`./data_scratch`、`./catalog.sqlite`）。因为 `run_manifest.json` 中仅保存相对路径（`raw_rel_path`、`output_rel_path`），回到实验室将结果同步至 NAS 后，只需修改 `.env` 中的 `EPHYS_OUTPUT_ROOT` 并执行 `nf-ephys catalog rebuild`，即可在任意工作站零损重建完整目录库。
+- **`.env` 加载说明**：`nf-ephys run` 支持 `--env-file <路径>` 显式指定配置文件；`nf-ephys catalog ...` 默认从当前工作目录 `.env` 或进程环境变量读取配置。
+- **回实验室真实数据验收清单**：
+  1. 连续四极管：`nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=<相对路径> --set sorter.detect_sign=0` 与 `recipes/continuous_tetrode_lupin.yaml`。
+  2. 硅探针：`recipes/continuous_silicon_ks4.yaml` 与 `recipes/continuous_silicon_sc2.yaml`。
+  3. 在线 `.plx` 切片与 MClust 4.4：`recipes/snippet_tetrode_ms5_aligned.yaml` 与 `recipes/mclust_import.yaml`。
+  4. 目录库完整闭环：`nf-ephys catalog list` → `python scripts/launch_phy.py <phy_export>/params.py` → `nf-ephys catalog sync-phy --run-id <RUN_ID>` → `nf-ephys catalog rebuild`。
+  5. 长时程实测质控复核：在多分钟真实记录上检查 `amplitude_scalings`、`amplitude_cutoff` 与 `presence_ratio`（60 s 统计窗；短于 60 s 的合成测试出现窗长告警属正常现象）。
+  6. 下游生态互通：通过相对路径 `run_manifest.json` 与 `phy_export/` 向流形分析、空间解码及行为学插件包提供标准化输出。
 
 ### 环境自检
 
@@ -154,7 +260,7 @@ python -c "import torch, spikeinterface as si, mountainsort5, phylib; print('CUD
 
 ### 依赖锁定与上游冲突规避说明
 
-- `numpy>=1.24.0,<2.0.0`：`numba` 与 `spikeinterface==0.105.x` 的 `np.argsort(..., stable=True)` 存在 NumPy 1.x/2.x 边界差异；`sort_silicon_probe.py` 与 `sort_continuous_tetrode.py` 已内置 `_si_numpy1_from_samples_compat()` 上下文兼容垫片，确保 `tridesclous2` 在 NumPy 1.26.x 上零报错运行。
+- `numpy>=1.24.0,<2.0.0`（单环境与 `env-phy.yml`）：`numba` 与 `spikeinterface==0.105.x` 的 `np.argsort(..., stable=True)` 存在 NumPy 1.x/2.x 边界差异；`neuroflow_ephys.core.compat.si_numpy1_from_samples_compat()` 以懒加载上下文垫片方式兼容 `NumpySorting.from_samples_and_labels` 与 `NpzSortingExtractor.write_sorting`，确保 `mountainsort5` 与 `tridesclous2` 在 NumPy 1.26.x 上零报错运行。
 - `zarr>=2.16.0,<3.0.0`：SpikeInterface `0.105` 在 `zarr>=3.0` 环境下写入 `templates.zarr` 会触发 `NotImplementedError`；本套件调用 `tridesclous2` 时默认设置 `"save_array": False`，即使环境中安装了 `zarr 3.x` 也能稳定完成分选与最终导出。
 
 ---
@@ -167,7 +273,7 @@ python -c "import torch, spikeinterface as si, mountainsort5, phylib; print('CUD
 
 #### 1. Kilosort 4（GPU，支持刚体/非刚体漂移校正）
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\silicon_probe.bin" `
   --output-dir "D:\data\phy_silicon_ks4" `
   --data-format binary `
@@ -181,7 +287,7 @@ python sort_silicon_probe.py `
 
 #### 2. MountainSort 5（CPU，支持 Scheme 1 / 2 / 3）
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\spikeglx_ap_folder" `
   --output-dir "D:\data\phy_silicon_ms5" `
   --data-format spikeglx `
@@ -194,7 +300,7 @@ python sort_silicon_probe.py `
 
 #### 3. Tridesclous 2（CPU SVD + Peeler，支持可选 DREDge 漂移校正）
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\silicon_probe.bin" `
   --output-dir "D:\data\phy_silicon_tdc2" `
   --data-format binary `
@@ -284,7 +390,7 @@ python sort_silicon_probe.py `
 
 ```powershell
 # Kilosort 4 (nblocks=0, wTEMP.npz)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ks4" `
   --data-format plexon `
@@ -295,7 +401,7 @@ python sort_continuous_tetrode.py `
   --sampling-frequency 40000.0
 
 # MountainSort 5 (按组隔离运行, 双向极性检测 + 预处理缓存)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ms5" `
   --data-format plexon `
@@ -305,7 +411,7 @@ python sort_continuous_tetrode.py `
   --cache-preprocessed
 
 # Tridesclous 2 (按组隔离运行, CPU SVD + Peeler)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_tdc2" `
   --data-format plexon `
@@ -348,7 +454,7 @@ python sort_continuous_tetrode.py `
 集成了 5 倍 `CubicSpline` 亚采样波谷对齐（`taper` 边界平滑衰减）、MountainSort 5 Scheme 1/3 跨块漂移追踪（支持 `--scheme3-memory-blocks` 历史活跃原型记忆与 `--large-cluster-classifier {knn,ms5}`）以及官方无连续流稀疏 `SortingAnalyzer`（全 9 项官方扩展）+ `export_to_phy`。
 
 ```powershell
-python sort_tetrode_snippets_ms5_aligned.py `
+python scripts/sort_tetrode_snippets_ms5_aligned.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_ms5_aligned" `
   --n-channels 64 `
@@ -407,7 +513,7 @@ python sort_tetrode_snippets_ms5_aligned.py `
 ### 6.3 `sort_tetrode_snippets_ms5_scheme1.py`（原生 MS5 Scheme 1）
 
 ```powershell
-python sort_tetrode_snippets_ms5_scheme1.py `
+python scripts/sort_tetrode_snippets_ms5_scheme1.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_ms5_scheme1" `
   --n-channels 64 `
@@ -452,7 +558,7 @@ python sort_tetrode_snippets_ms5_scheme1.py `
 按四极管沙箱调用官方 MATLAB Wave_clus 3.0.3（4 层 Haar 小波分解 + KS/Lilliefors 特征筛选 + 官方 `cluster_64.exe` 超顺磁聚类），导出 Phy 2.1 与原生 `waveclus_native_outputs/`。需本机安装 MATLAB（或在 `--matlab-exe` 指定路径）。
 
 ```powershell
-python sort_tetrode_snippets_waveclus3.py `
+python scripts/sort_tetrode_snippets_waveclus3.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_waveclus3" `
   --n-channels 64 `
@@ -520,7 +626,7 @@ python sort_tetrode_snippets_waveclus3.py `
 原始基线管线：对四根微丝执行严格同时戳交集（`np.intersect1d`）+ MS5 核心聚类。支持标准 17 项参数（`--data-path`, `--output-dir`, `--n-channels`, `--probe-pitch`, `--npca-per-channel`, `--npca-per-subdivision`, `--detect-threshold-sigma`, `--min-amplitude-uv`, `--detect-sign`, `--waveform-samples-per-cluster`, `--all-waveforms`, `--skip-alignment`, `--save-full-waveforms`, `--apply-auto-groups`/`--no-apply-auto-groups`, `--subtract-baseline`/`--no-subtract-baseline`, `--recording-duration-sec`, `--max-threads`, `--random-seed`）。
 
 ```powershell
-python sort_tetrode_snippets.py `
+python scripts/sort_tetrode_snippets.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_baseline" `
   --n-channels 64
@@ -536,7 +642,7 @@ python sort_tetrode_snippets.py `
 - **兼容标准头与无头 `.ntt` + 毫秒级同源 `.plx` 定标**：同时识别 16,384 字节 Neuralynx ASCII 头与无头 `Mat2NlxTT`（`FieldSelection=[1 1 0 0 1 0]`），并在 $< 2\,\text{ms}$ 内直接解析同目录 `.plx` 的 `GlobalHeader` + `DspChannelHeader` 恢复物理 $\mu\text{V}$ 增益、采样率与会话时长。
 
 ```powershell
-python convert_mclust_to_phy.py `
+python scripts/convert_mclust_to_phy.py `
   --input-dir "E:\1_56 test" `
   --output-dir "E:\1_56 test\phy_mclust_converted" `
   --mode auto `
@@ -576,10 +682,10 @@ python convert_mclust_to_phy.py `
 
 | 脚本 | 运行命令 | 参数与功能说明 |
 | :--- | :--- | :--- |
-| **`install_phy_plugins.py`** | `python install_phy_plugins.py` | 自动部署 `invivo_tetrode_plugins.py` → `~/.phy/plugins/`、`bin/klustakwik.exe` → `~/.phy/klustakwik.exe`、`wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`，对两个 C++ 可执行程序做子进程冒烟测试并配置 `~/.phy/phy_config.py`。 |
-| **`launch_phy.py`** | `python launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | 绕过 Windows WDAC/Device Guard 拦截，自动注入 Traitlets 5.x `LazyConfigValue` 补丁，并设置 `--n-spikes-waveforms`（默认 `5000`），透传 `--clear-state` / `--clear-cache`。 |
-| **`cache_phy_waveforms.py`** | `python cache_phy_waveforms.py --result-dir "path/to/output"` | 必填 `--result-dir`：为已有 `sorting_analyzer/` + `phy_export/` 补算 `_phy_spikes_subset.*.npy`，消除 Phy 磁盘寻道卡顿。 |
-| **`check_plx_duration.py`** | `python check_plx_duration.py "path/to/file.plx"` | 位置参数 `plx_path`：快速检查 Plexon `.plx` 时钟频率、总脉冲数、Stop 事件与连续 LFP 时长。 |
+| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | 自动部署 `invivo_tetrode_plugins.py` → `~/.phy/plugins/`、`bin/klustakwik.exe` → `~/.phy/klustakwik.exe`、`wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`，对两个 C++ 可执行程序做子进程冒烟测试并配置 `~/.phy/phy_config.py`。 |
+| **`launch_phy.py`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | 绕过 Windows WDAC/Device Guard 拦截，自动注入 Traitlets 5.x `LazyConfigValue` 补丁，并设置 `--n-spikes-waveforms`（默认 `5000`），透传 `--clear-state` / `--clear-cache`。 |
+| **`cache_phy_waveforms.py`** | `python scripts/cache_phy_waveforms.py --result-dir "path/to/output"` | 必填 `--result-dir`：为已有 `sorting_analyzer/` + `phy_export/` 补算 `_phy_spikes_subset.*.npy`，消除 Phy 磁盘寻道卡顿。 |
+| **`check_plx_duration.py`** | `python scripts/check_plx_duration.py "path/to/file.plx"` | 位置参数 `plx_path`：快速检查 Plexon `.plx` 时钟频率、总脉冲数、Stop 事件与连续 LFP 时长。 |
 
 ---
 
@@ -651,6 +757,6 @@ output_phy_dir/
 当上游 `spikeinterface`、`numpy`、`zarr`、`kilosort` 或 `phylib` 发布更新需要同步兼容或升级分发包版本时，请按 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 流程同步更新 `pyproject.toml`、`requirements.txt`、`environment.yml`、双语 README 与 `invivo_ephys_preprocessing.zip` 后提交 Pull Request。
 
 ### 常见故障排查
-1. **Phy 报错 `PermissionError: [WinError 32]`**：Windows 上残留 Phy 进程占用 `.npy` 内存映射锁；结束残留 Python 进程后改用 `python launch_phy.py "path/to/params.py"` 启动。
+1. **Phy 报错 `PermissionError: [WinError 32]`**：Windows 上残留 Phy 进程占用 `.npy` 内存映射锁；结束残留 Python 进程后改用 `python scripts/launch_phy.py "path/to/params.py"` 启动。
 2. **Phy 快捷键（`G`/`M`/`N`/`W`）无响应**：切换 Windows 输入法为纯英文（`ENG`）、关闭 `Caps Lock`，并点击 `ClusterView` 表格获取焦点。
 3. **`tridesclous2` 在 NumPy 1.x / Zarr 3.x 下报错**：`sort_silicon_probe.py` 与 `sort_continuous_tetrode.py` 已内置 `_si_numpy1_from_samples_compat()` 与 `save_array=False`，可直接规避。

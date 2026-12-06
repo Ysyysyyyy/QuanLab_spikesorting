@@ -78,7 +78,9 @@ in_vivo_ephys_suite/
 ├── scripts/                               # Thin backward-compatible CLI wrappers & Phy tools
 ├── plugins/invivo_tetrode_plugins.py      # Phy 2.1.0 plugin: 9 full-param engines + ClusterView
 ├── recipes/                               # Standard YAML recipes (tetrode, silicon, snippets, mclust)
-├── docker/docker-compose.yml              # Optional DataJoint MySQL 8.0 service
+├── docker/                                # Headless compute Dockerfile & DataJoint MySQL 8.0 Compose
+│   ├── Dockerfile                         # CPU/GPU nf-ephys batch sorting image
+│   └── docker-compose.yml                 # DataJoint MySQL 8.0 (`db`) + optional `runner` profile
 ├── env/                                   # Split Conda specs (env-core.yml, env-phy.yml)
 ├── tests/                                 # Pytest suite (config/paths, catalog, slow E2E)
 ├── docs/                                  # SCRIPT_ITERATION_HISTORY.md + docs/adr/0001..0004.md
@@ -117,39 +119,143 @@ in_vivo_ephys_suite/
 
 ---
 
-## 3. Installation, Environment & Dependency Policy
+## 3. Installation, Environment, Container & NAS Deployment
 
-### Conda Setup (Recommended)
+Choose the deployment path that matches your workstation or cluster. All paths expose the same `nf-ephys` CLI and backward-compatible `python scripts/<name>.py` wrappers.
+
+### Option A — Conda Single Environment (`environment.yml`, Quickest Desktop Setup)
 
 ```bash
+git clone https://github.com/Ysyysyyyy/QuanLab_spikesorting.git
+cd QuanLab_spikesorting
 conda env create -f environment.yml
 conda activate neurobiology_workflow
-pip install -e .
+pip install -e . --no-deps --no-build-isolation
+nf-ephys install-plugins
 ```
 
-Split environments are also provided in [`env/env-core.yml`](env/env-core.yml) and [`env/env-phy.yml`](env/env-phy.yml).
+### Option B — Conda / Mamba Dual-Environment Split (Recommended Long-Term)
 
-### NAS Storage & Quick `nf-ephys` Usage
-
-Copy `.env.example` to `.env` and set your 4 root directories (`EPHYS_DATA_ROOT`, `EPHYS_OUTPUT_ROOT`, `EPHYS_SCRATCH_ROOT`, `EPHYS_CATALOG_DB`), then run recipes or query the SQLite catalog:
+Separates modern compute (`ephys-core`: NumPy 2.x, SpikeInterface ≥ 0.106, Kilosort 4, NWB, Pynapple, DataJoint) from the pinned PyQt5 GUI (`ephys-phy`: NumPy < 2.0, Phy 2.1, `phylib`, `umap-learn`, `hdbscan`) so GUI dependencies never block sorter upgrades:
 
 ```bash
-nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=recording.rhd --set export.output_dir=out/session01
-nf-ephys catalog list
-nf-ephys catalog sync-phy --run-id <RUN_ID> --phy-dir out/session01/phy_export
-nf-ephys catalog rebuild
+# 1. Compute & sorting environment
+conda env create -f env/env-core.yml   # or: mamba env create -f env/env-core.yml
+conda activate ephys-core
+pip install -e . --no-deps --no-build-isolation
+
+# 2. Interactive Phy 2.1 curation GUI environment
+conda env create -f env/env-phy.yml
+conda activate ephys-phy
+python scripts/install_phy_plugins.py
 ```
 
-For optional DataJoint + MySQL 8.0 orchestration, start `docker compose -f docker/docker-compose.yml up -d`.
-
-### Pip Setup (Python 3.10–3.11)
+Typical cross-environment workflow:
 
 ```bash
-conda create -n neurobiology_workflow python=3.11 -y
-conda activate neurobiology_workflow
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
+# Sort in ephys-core
+conda activate ephys-core
+nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=sub-M01/ses-01/rec.rhd --set export.output_dir=sub-M01/ses-01/ms5
+
+# Curate in ephys-phy (reads portable relative dat_path in phy_export/params.py)
+conda activate ephys-phy
+python scripts/launch_phy.py "<EPHYS_OUTPUT_ROOT>/sub-M01/ses-01/ms5/phy_export/params.py"
+
+# Sync manual Phy labels back to SQLModel catalog
+conda activate ephys-core
+nf-ephys catalog sync-phy --run-id <RUN_ID> --phy-dir "<EPHYS_OUTPUT_ROOT>/sub-M01/ses-01/ms5/phy_export"
 ```
+
+### Option C — `pip` / `uv` Virtual Environment & Offline `conda-pack`
+
+[`pyproject.toml`](pyproject.toml) defines modular extras: `[catalog]`, `[datajoint]`, `[ks4]`, `[nwb]`, `[bci]`, `[phy]`, and `[dev]`. Using [`uv`](https://docs.astral.sh/uv/) for fast reproducible installs:
+
+```bash
+uv venv --python 3.11 .venv
+# Linux/macOS: source .venv/bin/activate  |  Windows PowerShell: .venv\Scripts\Activate.ps1
+uv pip install torch --index-url https://download.pytorch.org/whl/cu121
+uv pip install -e ".[catalog,ks4,nwb,bci,phy]"
+```
+
+For air-gapped lab workstations without internet access, pack a pre-built environment on a connected machine:
+
+```bash
+conda install -c conda-forge conda-pack -y
+conda pack -n ephys-core -o ephys-core.tar.gz
+# On the offline lab machine:
+mkdir -p ephys-core && tar -xzf ephys-core.tar.gz -C ephys-core
+./ephys-core/bin/conda-unpack
+```
+
+### Option D — Docker / Docker Compose & HPC Apptainer/Singularity
+
+[`docker/Dockerfile`](docker/Dockerfile) packages headless CPU/GPU batch sorting (`nf-ephys`), while [`docker/docker-compose.yml`](docker/docker-compose.yml) provides the DataJoint MySQL 8.0 service (`db`) plus an optional `runner` profile.
+
+> [!NOTE]
+> Phy 2.1 Qt5 GUI runs on the host (`ephys-phy`) rather than inside the headless container; containers write portable relative `dat_path` entries to `phy_export/params.py` so the host GUI opens them directly. `docker/Dockerfile` is syntactically verified and awaits its first `docker build` on a Docker-enabled host.
+
+```bash
+# 1. Start DataJoint MySQL 8.0 only (default service)
+docker compose -f docker/docker-compose.yml up -d
+
+# 2. Build & run headless CPU image
+docker build -t neuroflow-ephys:cpu -f docker/Dockerfile .
+docker run --rm \
+  -v /mnt/nas/raw_ephys:/data/raw:ro \
+  -v /mnt/nas/sorted_ephys:/data/sorted \
+  -v /nvme/scratch:/data/scratch \
+  -v /local/nf_catalog:/data/catalog \
+  neuroflow-ephys:cpu run recipes/continuous_tetrode_ms5.yaml \
+  --set input.data_path=sub-M01/ses-01/rec.rhd \
+  --set export.output_dir=sub-M01/ses-01/ms5
+
+# 3. Build & run NVIDIA GPU image (Kilosort 4)
+docker build -t neuroflow-ephys:gpu -f docker/Dockerfile \
+  --build-arg BASE_IMAGE=pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime \
+  --build-arg INSTALL_EXTRAS=catalog,ks4,nwb,bci .
+docker run --rm --gpus all \
+  -v /mnt/nas/raw_ephys:/data/raw:ro \
+  -v /mnt/nas/sorted_ephys:/data/sorted \
+  -v /nvme/scratch:/data/scratch \
+  -v /local/nf_catalog:/data/catalog \
+  neuroflow-ephys:gpu run recipes/continuous_silicon_ks4.yaml \
+  --set input.data_path=sub-M01/ses-01/ap.bin \
+  --set export.output_dir=sub-M01/ses-01/ks4
+
+# 4. Or use the Compose runner profile alongside MySQL 8.0
+docker compose -f docker/docker-compose.yml --profile runner run --rm runner \
+  run recipes/continuous_tetrode_ms5.yaml \
+  --set input.data_path=sub-M01/ses-01/rec.rhd \
+  --set export.output_dir=sub-M01/ses-01/ms5
+
+# 5. HPC clusters without Docker daemon (Apptainer / Singularity)
+apptainer build neuroflow_ephys.sif docker-daemon://neuroflow-ephys:gpu
+apptainer exec --nv \
+  --bind /mnt/nas/raw:/data/raw:ro,/mnt/nas/sorted:/data/sorted,/nvme/scratch:/data/scratch \
+  neuroflow_ephys.sif nf-ephys run recipes/continuous_silicon_ks4.yaml
+```
+
+### NAS 4-Root Storage, Remote/Offline Workflow & Lab Validation Checklist
+
+Copy [`.env.example`](.env.example) to `.env` (gitignored) and configure the 4 storage roots:
+
+| Variable | Role | Recommended Location |
+| :--- | :--- | :--- |
+| `EPHYS_DATA_ROOT` | Read-only raw recordings | Lab NAS SMB/NFS (`Z:\raw_ephys` / `\\NAS\share\raw_ephys` / `/mnt/nas/raw_ephys`) |
+| `EPHYS_OUTPUT_ROOT` | Archived `phy_export/`, `sorting_analyzer/`, `run_manifest.json` | Lab NAS or workstation archive (`Y:\sorted_ephys` / `/mnt/nas/sorted_ephys`) |
+| `EPHYS_SCRATCH_ROOT` | High-IOPS `preprocessed_cache/` & sorter work dirs | **MUST be local NVMe SSD** (never cross-network SMB) |
+| `EPHYS_CATALOG_DB` | Local SQLite metadata catalog | **MUST be local SSD** (never SMB/NAS to prevent SQLite lock corruption) |
+| `DJ_HOST`, `DJ_PORT`, `DJ_USER`, `DJ_PASS`, `DATABASE_PREFIX` | Optional DataJoint MySQL 8.0 server | Defaults to `127.0.0.1:3306`, `nf_` |
+
+- **Working remotely / offline away from lab NAS**: Point `.env` to local folders (`./data_raw`, `./data_sorted`, `./data_scratch`, `./catalog.sqlite`). Because `run_manifest.json` stores portable relative paths (`raw_rel_path`, `output_rel_path`), when you return to the lab and copy outputs onto the NAS, simply update `EPHYS_OUTPUT_ROOT` in `.env` and run `nf-ephys catalog rebuild` to restore the full SQLite catalog on any workstation.
+- **Note on `.env` resolution**: `nf-ephys run` accepts `--env-file <path>`, whereas `nf-ephys catalog ...` loads `.env` from the current working directory or process environment variables.
+- **Lab-Return Real-Data Validation Checklist**:
+  1. Continuous tetrode: `nf-ephys run recipes/continuous_tetrode_ms5.yaml --set input.data_path=<rel_path> --set sorter.detect_sign=0` and `recipes/continuous_tetrode_lupin.yaml`.
+  2. Silicon probe: `recipes/continuous_silicon_ks4.yaml` and `recipes/continuous_silicon_sc2.yaml`.
+  3. Online `.plx` snippets & MClust 4.4: `recipes/snippet_tetrode_ms5_aligned.yaml` and `recipes/mclust_import.yaml`.
+  4. Full catalog roundtrip: `nf-ephys catalog list` → `python scripts/launch_phy.py <phy_export>/params.py` → `nf-ephys catalog sync-phy --run-id <RUN_ID>` → `nf-ephys catalog rebuild`.
+  5. Long-recording QC check: verify `amplitude_scalings`, `amplitude_cutoff`, and `presence_ratio` (60 s bins) stabilize on real multi-minute sessions (short < 60 s synthetic tests emit expected bin-duration warnings).
+  6. Downstream interoperability: relative-path `run_manifest.json` and `phy_export/` outputs remain directly consumable by downstream manifold, decoding, and behavior packages.
 
 ### GPU & Package Self-Check
 
@@ -159,7 +265,7 @@ python -c "import torch, spikeinterface as si, mountainsort5, phylib; print('CUD
 
 ### Dependency Pinning & Compatibility Policy
 
-- `numpy>=1.24.0,<2.0.0`: Required because `numba` and `spikeinterface==0.105.x` (`np.argsort(..., stable=True)`) have NumPy 1.x/2.x boundary differences. Both `sort_silicon_probe.py` and `sort_continuous_tetrode.py` include `_si_numpy1_from_samples_compat()` so `tridesclous2` and `NumpySorting` run cleanly on NumPy 1.26.x.
+- `numpy>=1.24.0,<2.0.0` (single-env / `env-phy.yml`): Required because `numba` and `spikeinterface==0.105.x` (`np.argsort(..., stable=True)`) have NumPy 1.x/2.x boundary differences. `neuroflow_ephys.core.compat.si_numpy1_from_samples_compat()` lazily guards `NumpySorting.from_samples_and_labels` and `NpzSortingExtractor.write_sorting` so `mountainsort5` and `tridesclous2` run cleanly on NumPy 1.26.x.
 - `zarr>=2.16.0,<3.0.0`: SpikeInterface `0.105` raises `NotImplementedError` when writing `templates.zarr` under `zarr>=3.0`; `tridesclous2` in this suite sets `"save_array": False` to remain compatible even if `zarr 3.x` is installed.
 
 ---
@@ -172,7 +278,7 @@ Pipeline stages: `load_raw_recording` → `create_silicon_probe` → bandpass (3
 
 #### Kilosort 4 (GPU, Rigid/Non-Rigid Drift Correction)
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\silicon_probe.bin" `
   --output-dir "D:\data\phy_silicon_ks4" `
   --data-format binary `
@@ -186,7 +292,7 @@ python sort_silicon_probe.py `
 
 #### MountainSort 5 (CPU, Schemes 1 / 2 / 3)
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\spikeglx_ap_folder" `
   --output-dir "D:\data\phy_silicon_ms5" `
   --data-format spikeglx `
@@ -199,7 +305,7 @@ python sort_silicon_probe.py `
 
 #### Tridesclous 2 (CPU SVD + Peeler, Optional DREDge Motion Correction)
 ```powershell
-python sort_silicon_probe.py `
+python scripts/sort_silicon_probe.py `
   --data-path "D:\data\silicon_probe.bin" `
   --output-dir "D:\data\phy_silicon_tdc2" `
   --data-format binary `
@@ -289,7 +395,7 @@ Groups every 4 channels into an independent `shank_id` (`0..N/4-1`) separated by
 
 ```powershell
 # Kilosort 4 (nblocks=0, wTEMP.npz universal templates)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ks4" `
   --data-format plexon `
@@ -300,7 +406,7 @@ python sort_continuous_tetrode.py `
   --sampling-frequency 40000.0
 
 # MountainSort 5 (by tetrode group, bidirectional detection, cached preprocessing)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_ms5" `
   --data-format plexon `
@@ -310,7 +416,7 @@ python sort_continuous_tetrode.py `
   --cache-preprocessed
 
 # Tridesclous 2 (by tetrode group, CPU SVD + Peeler)
-python sort_continuous_tetrode.py `
+python scripts/sort_continuous_tetrode.py `
   --data-path "E:\data\continuous_tetrode.plx" `
   --output-dir "E:\data\phy_cont_tdc2" `
   --data-format plexon `
@@ -353,7 +459,7 @@ python sort_continuous_tetrode.py `
 Eliminates hardware trigger-clock trough jitter via 5x `CubicSpline` sub-sample alignment (with `taper` boundary decay), runs official MountainSort 5 Scheme 1 or Scheme 3 block drift tracking (with configurable `--scheme3-memory-blocks` and `--large-cluster-classifier {knn,ms5}`), and exports through official recordingless sparse `SortingAnalyzer` (all 9 extensions) + `export_to_phy`.
 
 ```powershell
-python sort_tetrode_snippets_ms5_aligned.py `
+python scripts/sort_tetrode_snippets_ms5_aligned.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_ms5_aligned" `
   --n-channels 64 `
@@ -412,7 +518,7 @@ python sort_tetrode_snippets_ms5_aligned.py `
 ### 6.3 `sort_tetrode_snippets_ms5_scheme1.py` (Native MS5 Scheme 1)
 
 ```powershell
-python sort_tetrode_snippets_ms5_scheme1.py `
+python scripts/sort_tetrode_snippets_ms5_scheme1.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_ms5_scheme1" `
   --n-channels 64 `
@@ -457,7 +563,7 @@ python sort_tetrode_snippets_ms5_scheme1.py `
 Runs official MATLAB Wave_clus 3.0.3 (4-level Haar wavelet decomposition + KS/Lilliefors feature selection + compiled `cluster_64.exe` Superparamagnetic Clustering) per tetrode and exports Phy 2.1 + native `waveclus_native_outputs/`. Requires MATLAB on `PATH` (or `--matlab-exe`).
 
 ```powershell
-python sort_tetrode_snippets_waveclus3.py `
+python scripts/sort_tetrode_snippets_waveclus3.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_waveclus3" `
   --n-channels 64 `
@@ -525,7 +631,7 @@ python sort_tetrode_snippets_waveclus3.py `
 Original baseline pipeline matching 4-wire events via exact simultaneous timestamp intersection (`np.intersect1d`) + MountainSort 5 core clustering. Accepts the standard 17 flags (`--data-path`, `--output-dir`, `--n-channels`, `--probe-pitch`, `--npca-per-channel`, `--npca-per-subdivision`, `--detect-threshold-sigma`, `--min-amplitude-uv`, `--detect-sign`, `--waveform-samples-per-cluster`, `--all-waveforms`, `--skip-alignment`, `--save-full-waveforms`, `--apply-auto-groups`/`--no-apply-auto-groups`, `--subtract-baseline`/`--no-subtract-baseline`, `--recording-duration-sec`, `--max-threads`, `--random-seed`).
 
 ```powershell
-python sort_tetrode_snippets.py `
+python scripts/sort_tetrode_snippets.py `
   --data-path "E:\data\recording.plx" `
   --output-dir "E:\data\phy_baseline" `
   --n-channels 64
@@ -541,7 +647,7 @@ Converts directories produced by **MClust 4.4** (`RunClustBatch` KlustaKwik and/
 - **Headered & Headerless `.ntt` + `<2 ms` Sibling `.plx` Calibration**: Supports both standard 16,384-byte Neuralynx `.ntt` headers and headerless `Mat2NlxTT` (`FieldSelection=[1 1 0 0 1 0]`) files, automatically recovering exact per-channel $\mu\text{V}$ gains, sampling rate, and session duration from sibling `.plx` headers without scanning data blocks.
 
 ```powershell
-python convert_mclust_to_phy.py `
+python scripts/convert_mclust_to_phy.py `
   --input-dir "E:\1_56 test" `
   --output-dir "E:\1_56 test\phy_mclust_converted" `
   --mode auto `
@@ -581,10 +687,10 @@ python convert_mclust_to_phy.py `
 
 | Script | Command | Parameters & Purpose |
 | :--- | :--- | :--- |
-| **`install_phy_plugins.py`** | `python install_phy_plugins.py` | Deploys `invivo_tetrode_plugins.py` → `~/.phy/plugins/`, `bin/klustakwik.exe` → `~/.phy/klustakwik.exe`, and `wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`; runs subprocess smoke checks on both C++ binaries and writes `~/.phy/phy_config.py`. |
-| **`launch_phy.py`** | `python launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | Bypasses Windows WDAC/Device Guard `.exe` blocks, applies Traitlets 5.x `LazyConfigValue` hotfix, and sets `--n-spikes-waveforms` (default `5000`). Supports Phy CLI passthrough (`--clear-state`, `--clear-cache`). |
-| **`cache_phy_waveforms.py`** | `python cache_phy_waveforms.py --result-dir "path/to/output"` | Pre-computes `_phy_spikes_subset.*.npy` from an existing `sorting_analyzer/` + `phy_export/` directory (`--result-dir`, required) to eliminate Phy disk-seek lag. |
-| **`check_plx_duration.py`** | `python check_plx_duration.py "path/to/file.plx"` | Positional `plx_path`: inspects Plexon `.plx` clock rate, total spikes, hardware Stop event, and continuous LFP stream duration. |
+| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | Deploys `invivo_tetrode_plugins.py` → `~/.phy/plugins/`, `bin/klustakwik.exe` → `~/.phy/klustakwik.exe`, and `wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`; runs subprocess smoke checks on both C++ binaries and writes `~/.phy/phy_config.py`. |
+| **`launch_phy.py`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | Bypasses Windows WDAC/Device Guard `.exe` blocks, applies Traitlets 5.x `LazyConfigValue` hotfix, and sets `--n-spikes-waveforms` (default `5000`). Supports Phy CLI passthrough (`--clear-state`, `--clear-cache`). |
+| **`cache_phy_waveforms.py`** | `python scripts/cache_phy_waveforms.py --result-dir "path/to/output"` | Pre-computes `_phy_spikes_subset.*.npy` from an existing `sorting_analyzer/` + `phy_export/` directory (`--result-dir`, required) to eliminate Phy disk-seek lag. |
+| **`check_plx_duration.py`** | `python scripts/check_plx_duration.py "path/to/file.plx"` | Positional `plx_path`: inspects Plexon `.plx` clock rate, total spikes, hardware Stop event, and continuous LFP stream duration. |
 
 ---
 
@@ -656,6 +762,6 @@ output_phy_dir/
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) for the GitHub Pull Request workflow when upgrading `spikeinterface`, `numpy`, `zarr`, `kilosort`, or `phylib`.
 
 ### Common Troubleshooting
-1. **Phy `PermissionError: [WinError 32]` on Windows**: Close any lingering Python/Phy process locking `.npy` memmaps and launch via `python launch_phy.py "path/to/params.py"`.
+1. **Phy `PermissionError: [WinError 32]` on Windows**: Close any lingering Python/Phy process locking `.npy` memmaps and launch via `python scripts/launch_phy.py "path/to/params.py"`.
 2. **Shortcuts (`G`/`M`/`N`/`W`) not working in Phy**: Switch Windows IME to English (`ENG`), turn off `Caps Lock`, and click inside `ClusterView`.
 3. **`tridesclous2` on NumPy 1.x / Zarr 3.x**: Handled automatically by `_si_numpy1_from_samples_compat()` and `save_array=False` in `sort_silicon_probe.py` and `sort_continuous_tetrode.py`.

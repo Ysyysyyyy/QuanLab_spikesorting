@@ -17,5 +17,29 @@ services:
       timeout: 10s
       retries: 10
 
+  runner:
+    profiles: ["runner"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    # Optional: load host .env overrides via `env_file: [../.env]`
+    environment:
+      EPHYS_DATA_ROOT: /data/raw
+      EPHYS_OUTPUT_ROOT: /data/sorted
+      EPHYS_SCRATCH_ROOT: /data/scratch
+      EPHYS_CATALOG_DB: /data/catalog/catalog.sqlite
+      DJ_HOST: db
+      DJ_PORT: "3306"
+      DJ_USER: root
+      DJ_PASS: ${DJ_PASS:-change_me_local_dev}
+      DATABASE_PREFIX: ${DATABASE_PREFIX:-nf_}
+    volumes:
+      - ${EPHYS_DATA_ROOT:-../data_raw}:/data/raw:ro
+      - ${EPHYS_OUTPUT_ROOT:-../data_sorted}:/data/sorted
+      - ${EPHYS_SCRATCH_ROOT:-../data_scratch}:/data/scratch
+      - nf_catalog:/data/catalog
+    working_dir: /app
+
 volumes:
   dj_mysql_data:
+  nf_catalog:
