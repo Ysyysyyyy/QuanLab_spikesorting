@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("spikeinterface")
 
 
-def _write_synth_binary(path: Path, n_ch: int = 8, fs: int = 20000, dur: int = 12) -> Path:
+def _write_synth_binary(path: Path, n_ch: int = 8, fs: int = 20000, dur: int = 12, include_positive: bool = True) -> Path:
     rng = np.random.default_rng(123)
     n_samp = fs * dur
     data = rng.normal(0, 12.0, size=(n_samp, n_ch)).astype(np.float32)
@@ -24,7 +24,7 @@ def _write_synth_binary(path: Path, n_ch: int = 8, fs: int = 20000, dur: int = 1
         if n_ch >= 8 and k + 45 < n_samp - 150:
             data[k + 45 - 15 : k + 45 + 25, 6] += neg_wf
             data[k + 45 - 15 : k + 45 + 25, 7] += 0.55 * neg_wf
-        if n_ch >= 6 and k + 90 < n_samp - 150:
+        if include_positive and n_ch >= 6 and k + 90 < n_samp - 150:
             data[k + 90 - 15 : k + 90 + 25, 4] += pos_wf
             data[k + 90 - 15 : k + 90 + 25, 5] += 0.60 * pos_wf
     np.clip(data, -30000, 30000).astype(np.int16).tofile(path)
@@ -160,7 +160,7 @@ def test_e2e_new_continuous_sorters_sc2_and_lupin(tmp_path: Path, sorter_name: s
     from neuroflow_ephys.core.paths import PathResolver
     from neuroflow_ephys.pipeline.runner import run_recipe
 
-    raw_file = _write_synth_binary(tmp_path / "tet8.bin", n_ch=8)
+    raw_file = _write_synth_binary(tmp_path / "tet8.bin", n_ch=8, include_positive=False)
     resolver = PathResolver(data_root=tmp_path, output_root=tmp_path / "out", catalog_db=tmp_path / "cat.sqlite")
 
     cfg = PipelineConfig(
@@ -185,3 +185,70 @@ def test_e2e_new_continuous_sorters_sc2_and_lupin(tmp_path: Path, sorter_name: s
     assert res.manifest.status == "completed"
     assert res.manifest.n_units >= 1
     assert res.phy_dir is not None and (res.phy_dir / "params.py").is_file()
+
+
+def test_official_curation_labelers(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import spikeinterface.curation as scur
+    from neuroflow_ephys.config.models import PostprocessConfig
+    from neuroflow_ephys.postprocess.analyzer import label_units_official
+
+    qm_df = pd.DataFrame(
+        {
+            "isi_violations_ratio": [0.01, 0.50, 0.80, float("nan")],
+            "amplitude_cutoff": [0.02, 0.10, 0.05, 0.01],
+            "presence_ratio": [0.95, 0.80, 0.99, 0.99],
+            "snr": [8.0, 2.0, 10.0, 10.0],
+        },
+        index=[0, 1, 2, 3],
+    )
+
+    # 1. Default threshold_metrics_label_units (inclusive boundaries & NaN -> mua)
+    res_th = label_units_official(qm_df, analyzer=None, cfg=PostprocessConfig())
+    assert list(res_th["group"]) == ["good", "good", "mua", "mua"]
+
+    # 2. Custom JSON thresholds file
+    th_file = tmp_path / "thresholds.json"
+    th_file.write_text(json.dumps({"snr": {"greater": 9.0}}), encoding="utf-8")
+    res_json = label_units_official(
+        qm_df, analyzer=None, cfg=PostprocessConfig(curation_thresholds_file=str(th_file))
+    )
+    assert list(res_json["group"]) == ["mua", "mua", "good", "good"]
+
+    # 3. Bombcell mode mapping
+    monkeypatch.setattr(
+        scur,
+        "bombcell_label_units",
+        lambda sorting_analyzer, thresholds=None: pd.DataFrame(
+            {"bombcell_label": ["non_soma_good", "non_soma_mua", "non_soma", "good"]},
+            index=qm_df.index,
+        ),
+    )
+    res_bc = label_units_official(
+        qm_df, analyzer=object(), cfg=PostprocessConfig(curation_method="bombcell")
+    )
+    assert list(res_bc["bombcell_label"]) == ["non_soma_good", "non_soma_mua", "non_soma", "good"]
+    assert list(res_bc["group"]) == ["good", "mua", "noise", "good"]
+
+    # 4. UnitRefine mode requires at least one model & maps sua/mua/noise
+    try:
+        label_units_official(qm_df, analyzer=object(), cfg=PostprocessConfig(curation_method="unitrefine"))
+        raise AssertionError("Expected ValueError when no UnitRefine model is provided")
+    except ValueError as exc:
+        assert "unitrefine_noise_model" in str(exc)
+
+    monkeypatch.setattr(
+        scur,
+        "unitrefine_label_units",
+        lambda sorting_analyzer, noise_neural_classifier=None, sua_mua_classifier=None: pd.DataFrame(
+            {"unitrefine_label": ["sua", "mua", "noise", "neural"], "unitrefine_probability": [0.95, 0.7, 0.99, 0.85]},
+            index=qm_df.index,
+        ),
+    )
+    res_ur = label_units_official(
+        qm_df,
+        analyzer=object(),
+        cfg=PostprocessConfig(curation_method="unitrefine", unitrefine_noise_model="AnoushkaJain3/UnitRefine"),
+    )
+    assert list(res_ur["group"]) == ["good", "mua", "noise", "good"]
+    assert list(res_ur["unitrefine_probability"]) == [0.95, 0.7, 0.99, 0.85]

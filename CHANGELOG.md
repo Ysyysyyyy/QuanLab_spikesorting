@@ -3,6 +3,11 @@
 All notable changes to the **In-Vivo Electrophysiology Suite (`neuroflow_ephys`)** are documented in this file.
 For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`docs/SCRIPT_ITERATION_HISTORY.md`](docs/SCRIPT_ITERATION_HISTORY.md).
 
+## [Unreleased]
+
+### Changed
+- **Official `spikeinterface.curation` Unit Labeling**: Replaced the manual 4-term QC boolean mask in `postprocess/analyzer.py` with official `spikeinterface.curation.threshold_metrics_label_units` (default) plus optional `bombcell_label_units` and `unitrefine_label_units` modes via `PostprocessConfig.curation_method`.
+
 ## [2.0.0] - 2026-12-06
 
 ### Added

@@ -136,7 +136,7 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
     phy_dir: Path | None = None
     analyzer_dir: Path | None = None
     summary_path: Path | None = None
-    n_units = good_count = mua_count = n_spikes = 0
+    n_units = good_count = mua_count = noise_count = n_spikes = 0
     sorter_version = "skipped"
 
     if "sort" in steps:
@@ -163,7 +163,7 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
                 logger=logger,
             )
             post.qm_df.to_csv(output_dir / "curation_report.csv")
-            good_count, mua_count = post.good_count, post.mua_count
+            good_count, mua_count, noise_count = post.good_count, post.mua_count, post.noise_count
             n_units = len(post.qm_df)
 
             if cfg.export.export_phy and "export_phy" in steps:
@@ -212,6 +212,7 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
         n_units=n_units,
         good_units=good_count,
         mua_units=mua_count,
+        noise_units=noise_count,
         n_spikes=n_spikes,
         elapsed_sec=round(time.time() - t0, 2),
     )

@@ -140,6 +140,10 @@ class PostprocessConfig(_StrictModel):
     qc_max_amp_cutoff: float = 0.1
     qc_min_presence: float = 0.8
     qc_min_snr: float = 2.0
+    curation_method: Literal["threshold", "bombcell", "unitrefine"] = "threshold"
+    curation_thresholds_file: str | None = None
+    unitrefine_noise_model: str | None = None
+    unitrefine_sua_mua_model: str | None = None
 
 
 class ExportConfig(_StrictModel):
