@@ -59,7 +59,7 @@ def _open_folder_in_explorer(path: Path) -> None:
         logger.warning(f"Could not open folder {path}: {exc}")
 
 
-def _build_export_dialog(controller: Any, plugin_ref: "InVivoCustomExportPlugin"):
+def _build_export_dialog(controller: Any, plugin_ref: "InVivoCustomExportPlugin", parent: Any = None):
     """Construct modal PyQt5 3-tab ExportCuratedDialog (lazy-importing PyQt5)."""
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import (
@@ -408,10 +408,16 @@ def _build_export_dialog(controller: Any, plugin_ref: "InVivoCustomExportPlugin"
 
             plugin_ref._is_exporting = True
             try:
-                if opts.save_phy_before_export and getattr(controller.supervisor, "_is_dirty", False):
+                sup = getattr(controller, "supervisor", None)
+                is_dirty = (
+                    bool(sup.is_dirty())
+                    if sup is not None and callable(getattr(sup, "is_dirty", None))
+                    else bool(getattr(sup, "_is_dirty", False))
+                )
+                if opts.save_phy_before_export and sup is not None and is_dirty:
                     self.log_box.append("[Phy] Saving unsaved manual curation changes...")
                     QApplication.processEvents()
-                    controller.supervisor.save()
+                    sup.save()
 
                 self.log_box.append("[Export] Extracting curated units & payloads...")
                 QApplication.processEvents()
@@ -437,7 +443,7 @@ def _build_export_dialog(controller: Any, plugin_ref: "InVivoCustomExportPlugin"
             finally:
                 plugin_ref._is_exporting = False
 
-    return ExportCuratedDialog(getattr(controller, "gui", None))
+    return ExportCuratedDialog(parent if parent is not None else getattr(controller, "gui", None))
 
 
 class InVivoCustomExportPlugin(IPlugin):
@@ -448,12 +454,48 @@ class InVivoCustomExportPlugin(IPlugin):
 
     def attach_to_controller(self, controller: Any) -> None:
         _ensure_exporters_on_path()
-        from invivo_exporters import load_from_controller, load_preset, run_export
+        import invivo_exporters
 
-        @connect
+        bound_supervisors: set[int] = set()
+
+        def _bind_supervisor_save_hook() -> None:
+            sup = getattr(controller, "supervisor", None)
+            if sup is None or id(sup) in bound_supervisors:
+                return
+            bound_supervisors.add(id(sup))
+
+            @connect(sender=sup)
+            def on_save_clustering(sender, spike_clusters, groups, *labels):
+                if self._is_exporting:
+                    return
+                preset = invivo_exporters.load_preset()
+                if not preset.auto_export_on_save or not preset.formats:
+                    return
+                self._is_exporting = True
+                try:
+                    logger.info("Running auto-export on save using saved preset...")
+                    dataset = invivo_exporters.load_from_controller(controller, preset)
+                    manifest = invivo_exporters.run_export(dataset, preset)
+                    logger.info(f"Auto-export completed -> {manifest['output_dir']}")
+                except Exception as exc:
+                    logger.warning(f"Auto-export on save failed: {exc}")
+                finally:
+                    self._is_exporting = False
+
+        # Support controllers that already have `.supervisor` attached; otherwise bind
+        # as soon as BaseController._set_supervisor() finishes (`controller_ready`).
+        _bind_supervisor_save_hook()
+
+        @connect(sender=controller)
+        def on_controller_ready(sender):
+            _bind_supervisor_save_hook()
+
+        @connect(sender=controller)
         def on_gui_ready(sender, gui):
+            _bind_supervisor_save_hook()
+
             def _open_export_dialog():
-                dlg = _build_export_dialog(controller, self)
+                dlg = _build_export_dialog(controller, self, parent=gui)
                 dlg.exec_()
 
             if hasattr(gui, "file_actions") and hasattr(gui.file_actions, "add"):
@@ -461,6 +503,8 @@ class InVivoCustomExportPlugin(IPlugin):
                     _open_export_dialog,
                     name="Export Curated Results...",
                     shortcut="Ctrl+Shift+E",
+                    alias="export_curated",
+                    set_busy=False,
                     docstring="Export curated spikes, waveforms, Clusterless marks, and behavior to NWB/Pynapple/ALF/MAT/HDF5.",
                 )
             else:
@@ -472,21 +516,3 @@ class InVivoCustomExportPlugin(IPlugin):
                 menu = gui.get_menu("&File") if hasattr(gui, "get_menu") else None
                 if menu is not None:
                     menu.addAction(act)
-
-        @connect(sender=controller.supervisor)
-        def on_save_clustering(sender, spike_clusters, groups, *labels):
-            if self._is_exporting:
-                return
-            preset = load_preset()
-            if not preset.auto_export_on_save or not preset.formats:
-                return
-            self._is_exporting = True
-            try:
-                logger.info("Running auto-export on save using saved preset...")
-                dataset = load_from_controller(controller, preset)
-                manifest = run_export(dataset, preset)
-                logger.info(f"Auto-export completed -> {manifest['output_dir']}")
-            except Exception as exc:
-                logger.warning(f"Auto-export on save failed: {exc}")
-            finally:
-                self._is_exporting = False
