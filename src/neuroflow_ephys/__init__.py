@@ -4,7 +4,6 @@ from .config.io import export_json_schema, load_config
 from .config.models import PipelineConfig
 from .core.manifest import RunManifest, SortingResult
 from .core.paths import PathResolver
-from .pipeline.runner import run_recipe
 from .version import __version__
 
 __all__ = [
@@ -17,3 +16,11 @@ __all__ = [
     "load_config",
     "run_recipe",
 ]
+
+
+def __getattr__(name: str):
+    if name == "run_recipe":
+        from .pipeline.runner import run_recipe
+
+        return run_recipe
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

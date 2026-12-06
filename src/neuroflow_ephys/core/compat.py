@@ -6,9 +6,6 @@ import contextlib
 from typing import Iterator
 
 import numpy as np
-import spikeinterface.full as si
-from spikeinterface.core.base import minimum_spike_dtype
-from spikeinterface.core.npzsortingextractor import NpzSortingExtractor
 
 
 @contextlib.contextmanager
@@ -17,6 +14,10 @@ def si_numpy1_from_samples_compat() -> Iterator[None]:
     if tuple(int(x) for x in np.__version__.split(".")[:2]) >= (2, 0):
         yield
         return
+
+    import spikeinterface.full as si
+    from spikeinterface.core.base import minimum_spike_dtype
+    from spikeinterface.core.npzsortingextractor import NpzSortingExtractor
 
     orig_fn = si.NumpySorting.from_samples_and_labels
 

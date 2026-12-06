@@ -10,9 +10,8 @@ jobs:
   hygiene-and-unit-tests:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (SHA-256 & SHA-1 compatible)
-        run: |
-          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
