@@ -596,6 +596,9 @@ output_phy_dir/
 └── sorting_metadata.json / conversion_metadata.json
 ```
 
+### Phy 自定义多格式导出插件与无头 CLI (`invivo_export_plugins.py`, `export_phy_results.py`)
+- 在 Phy 2.1 中按 **`Ctrl + Shift + E`**（或运行 `python export_phy_results.py <phy_dir> --formats nwb pynapple ibl_alf tabular`），可将核验结果导出为 11 种官方格式（`nwb`、`pynapple`、`ibl_alf`、`matlab`、`cellexplorer`、`hdf5`、`tabular`、`xarray_netcdf`、`spikeinterface`、`neo`、`clusterless`），并支持 `~/.phy/invivo_exporters/custom/` 自定义插件扩展与可选外部 DLC/试次/TTL 行为学挂载。
+
 ---
 
 ## 11. 质控指标与生理学自动化分类标准

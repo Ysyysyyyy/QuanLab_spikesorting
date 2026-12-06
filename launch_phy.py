@@ -30,10 +30,13 @@ def ensure_phy_waveform_config(n_spikes_waveforms: int = 1000) -> None:
         plugins_dir = phy_dir / "plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
         plugin_file = plugins_dir / "invivo_tetrode_plugins.py"
+        export_plugin_file = plugins_dir / "invivo_export_plugins.py"
         
         plugins_list = []
         if plugin_file.exists():
             plugins_list = ['TetrodeReclusterPlugin', 'InVivoTetrodeMetricsPlugin']
+        if export_plugin_file.exists():
+            plugins_list.append('InVivoCustomExportPlugin')
             
         # Explicitly initialize plugin lists to prevent LazyConfigValue len() error in Traitlets 5.x
         content = (
@@ -187,6 +190,7 @@ def main() -> None:
     print("    - Press 'b'     (BIC-GMM)         : Bayesian GMM model-selection split (9 params)")
     print("    - Press 'y'     (ISO-SPLIT 6)     : MountainSort 5 recursive dip-test split (4 params)")
     print("    - Press 'Ctrl + Z' (Undo)         : Instantly undo any split or curation action (Atomic)!")
+    print("    - Press 'Ctrl+Shift+E' (Export)   : Open Custom Multi-Format Export GUI (NWB/Pynapple/ALF/MAT/HDF5/Parquet/NetCDF)")
     print("")
     print("  [STANDARD PHY NAVIGATION]:")
     print("    - Toggle Mean / Cloud    : Press 'm' to toggle between mean waveform and raw waveform clouds.")

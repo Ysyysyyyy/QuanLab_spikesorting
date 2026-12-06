@@ -3,6 +3,13 @@
 All notable changes to the **In-Vivo Electrophysiology Suite** are documented in this file.
 For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`SCRIPT_ITERATION_HISTORY.md`](SCRIPT_ITERATION_HISTORY.md).
 
+## [1.x] - 2026-12-06
+
+### Added
+- **Pluggable Phy 2.1 Custom Export Plugin (`invivo_export_plugins.py`, `invivo_exporters/`) & CLI (`export_phy_results.py`)**:
+  - Synced from `main` into the flat-script `v1.x` bundle: `Ctrl+Shift+E` 3-tab PyQt5 export dialog + optional `Ctrl+S` auto-export hook + 11 built-in official exporters (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`) + custom drop-in plugins (`~/.phy/invivo_exporters/custom/`).
+  - Updated `install_phy_plugins.py` and `launch_phy.py` to deploy and register `InVivoCustomExportPlugin`.
+
 ## [1.1.0] - 2026-12-02
 
 ### Added

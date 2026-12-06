@@ -600,6 +600,9 @@ output_phy_dir/
 └── sorting_metadata.json / conversion_metadata.json
 ```
 
+### Custom Phy Export Plugin & Headless CLI (`invivo_export_plugins.py`, `export_phy_results.py`)
+- Press **`Ctrl + Shift + E`** (**File → Export Curated Results...**) inside Phy 2.1, or run `python export_phy_results.py <phy_dir> --formats nwb pynapple ibl_alf tabular`, to export curated spikes, waveforms, ACG/ISI, Tetrode 4-ch Clusterless marks, and optional DLC/trial/TTL behavior attachments across 11 official formats (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`), plus user-dropped `BaseExporter` plugins in `~/.phy/invivo_exporters/custom/`.
+
 ---
 
 ## 11. Quality Control Metrics & Curation Thresholds

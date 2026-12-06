@@ -86,6 +86,38 @@ def deploy_plugin_file() -> Path:
         raise FileNotFoundError(
             f"Could not locate 'invivo_tetrode_plugins.py' in {script_dir} or {dest_file}"
         )
+
+    export_dest = plugins_dir / "invivo_export_plugins.py"
+    export_src = next(
+        (c for c in (script_dir / "invivo_export_plugins.py", export_dest) if c.exists() and c != export_dest),
+        None,
+    )
+    if export_src:
+        shutil.copy2(export_src, export_dest)
+        print(f"  [SUCCESS] Copied custom export plugin:\n    {export_src} -> {export_dest}")
+
+    exporters_src = script_dir / "invivo_exporters"
+    exporters_dest = phy_dir / "invivo_exporters"
+    if exporters_src.is_dir():
+        exporters_dest.mkdir(parents=True, exist_ok=True)
+        for item in exporters_src.iterdir():
+            if item.name == "__pycache__":
+                continue
+            dst_item = exporters_dest / item.name
+            if item.is_dir():
+                if item.name == "custom":
+                    dst_item.mkdir(parents=True, exist_ok=True)
+                    for sub in item.iterdir():
+                        if sub.name == "__pycache__":
+                            continue
+                        dst_sub = dst_item / sub.name
+                        if sub.is_file() and (not dst_sub.exists() or sub.name == "README.md"):
+                            shutil.copy2(sub, dst_sub)
+                else:
+                    shutil.copytree(item, dst_item, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            elif item.is_file():
+                shutil.copy2(item, dst_item)
+        print(f"  [SUCCESS] Deployed pluggable exporters -> {exporters_dest}")
     return dest_file
 
 
@@ -243,6 +275,8 @@ def patch_phy_config() -> Path:
     config_file = phy_dir / "phy_config.py"
 
     target_plugins = ["TetrodeReclusterPlugin", "InVivoTetrodeMetricsPlugin"]
+    if (plugins_dir / "invivo_export_plugins.py").is_file():
+        target_plugins.append("InVivoCustomExportPlugin")
 
     config_block = (
         "# Auto-generated & In-Vivo Electrophysiology Plugin Configuration for Phy 2.1.0+\n"
@@ -299,7 +333,8 @@ def print_summary():
     print("    - [X]       : Robust Ledoit-Wolf / MCD Mahalanobis Outlier Stripping")
     print("    - [B]       : Bayesian BIC-GMM Model Selection Split (1..K BIC search)")
     print("    - [Y]       : Official MountainSort 5 ISO-SPLIT 6 Dip-Test Split")
-    print("    - [Ctrl+Z]  : 100% Atomic Undo for all split and merge actions!")
+    print("    - [Ctrl+Z]       : 100% Atomic Undo for all split and merge actions!")
+    print("    - [Ctrl+Shift+E] : Open Custom Multi-Format Export Dialog (NWB/Pynapple/ALF/MAT/HDF5/Parquet/NetCDF/Clusterless)")
     print("\n  [DYNAMIC IN-VIVO METRIC COLUMNS (Auto-calculated in ClusterView)]:")
     print("    - isi_viol  : Absolute refractory violation fraction (< 1.5 ms)")
     print("    - fr        : Built-in dynamic mean firing rate in Hz")
