@@ -86,7 +86,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("--output-dir", type=str, default="./mclust_phy_results")
 
     # 7. nf-ephys install-plugins
-    sub.add_parser("install-plugins", help="Install Phy 2.1 tetrode plugins & binaries into ~/.phy/.")
+    sub.add_parser("install-plugins", help="Install Phy 2.1 tetrode + custom export plugins & binaries into ~/.phy/.")
+
+    # 8. nf-ephys export (forwards to standalone scripts/export_phy_results.py / invivo_exporters)
+    sub.add_parser(
+        "export",
+        help="Export curated Phy results to NWB, Pynapple, IBL ALF, MATLAB, CellExplorer, HDF5, Parquet/Excel, NetCDF, SI, Neo, or Clusterless Marks.",
+        add_help=False,
+    )
 
     return parser
 
@@ -218,6 +225,21 @@ def main(argv: list[str] | None = None) -> int:
 
         subprocess.run([sys.executable, str(installer)], check=True)
         return 0
+
+    if args.command == "export":
+        resolver = PathResolver.from_env()
+        repo = resolver.repo_root or Path(__file__).resolve().parents[2]
+        exp_script = repo / "scripts" / "export_phy_results.py"
+        if exp_script.is_file():
+            import subprocess
+
+            proc = subprocess.run([sys.executable, str(exp_script), *unknown])
+            return int(proc.returncode)
+        # Fallback to ~/.phy/invivo_exporters if package was installed without repo_root
+        from .export.hooks import _ensure_exporters_on_path
+
+        _ensure_exporters_on_path()
+        raise FileNotFoundError(f"Could not locate export_phy_results.py at {exp_script}")
 
     parser.print_help()
     return 1

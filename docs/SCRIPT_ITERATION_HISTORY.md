@@ -2214,4 +2214,14 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 - 新增 `AGENTS.md`、`CLAUDE.md`、`docs/adr/0001..0004.md` 与 `tests/`（覆盖配置路径、SQLModel 目录库及 `mountainsort5` / `spykingcircus2` / `lupin` / `destripe` / `artifact` / 熔断器端到端 `pytest` 测试）。
 - **SHA-1 仓库迁移与容器/NAS 部署文档补全**：完成本地与 GitHub 仓库无损 SHA-256 → SHA-1 转换，恢复 `.github/workflows/ci.yml` 的 `actions/checkout@v4` 并实现 `spikeinterface` 懒加载；新增 `docker/Dockerfile` 与 `docker-compose.yml` 可选 `runner` profile，修正 `README.md`/`README_CN.md` 全部 `scripts/` 路径并补全 Conda 单/双环境、`uv`/`conda-pack`、Docker/Apptainer 与 NAS 四根目录离线迁移指南及真实数据验收清单。
 
+---
+
+## 第三十六阶段：Phy 2.1 可拔插自定义多格式导出插件 (`InVivoCustomExportPlugin`) 与 `v1.x` 扁平分发同步 (2026-12-06)
+
+1. **零侵入双端架构**：新增独立 [`plugins/invivo_export_plugins.py`](../plugins/invivo_export_plugins.py) 与 [`plugins/invivo_exporters/`](../plugins/invivo_exporters/)（不依赖 `neuroflow_ephys`，同时保持 [`invivo_tetrode_plugins.py`](../plugins/invivo_tetrode_plugins.py) SHA-256 `b13c8103242aa3ae` 逐字节不变）。
+2. **11 种官方下游导出器 + 用户热插拔扩展**：覆盖 `nwb`（`pynwb`）、`pynapple`（`TsGroup`）、`ibl_alf`（非破坏性 `EphysAlfCreator` + 稀疏/子集回退）、`matlab` / `cellexplorer`（`scipy.io.savemat`）、`hdf5`（`h5py`）、`tabular`（`pandas`/`pyarrow`/`openpyxl`）、`xarray_netcdf`（`xarray`+`netCDF4`）、`spikeinterface`（`NpzSortingExtractor`）、`neo`（`NeoMatlabIO`+可选 `NixIO`）与 `clusterless`（4 通道峰幅值 Mark），并支持在 `~/.phy/invivo_exporters/custom/*.py` 放入自定义 `BaseExporter` 子类。
+3. **PyQt5 交互弹窗、保存钩子与无头 CLI**：Phy 内按 `Ctrl+Shift+E` 打开 3 页签导出窗口（支持预设保存 `~/.phy/invivo_export_presets.json`、可选 `Ctrl+S` 自动导出、可选 `DLC`/试次/`TTL` 挂载、可选 `catalog.sqlite` 回写）；命令行提供 `nf-ephys export` 与 `scripts/export_phy_results.py`。
+4. **双分支同步**：已同步更新 `v1.x` 扁平脚本分支并重建 `invivo_ephys_preprocessing.zip`。
+
+
 

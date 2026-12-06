@@ -708,6 +708,28 @@ python scripts/convert_mclust_to_phy.py `
 
 **ClusterView 动态实时生理指标列 (`InVivoTetrodeMetricsPlugin`)**：`isi_viol`（$< 1.5\,\text{ms}$）、`fr`（Hz）、`t2p_ms`（谷峰间期 ms）、`burst_idx`（$\text{mean}(\text{ACG}_{3\text{–}5\,\text{ms}}) / \text{mean}(\text{ACG}_{200\text{–}300\,\text{ms}})$）、`cell_type`（`Pyr` / `Int` / `SUA` / `MUA`）。
 
+### 9.1 可拔插自定义导出插件与无头命令行 (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
+
+在 Phy 2.1 中按 **`Ctrl + Shift + E`**（或点击 **File → Export Curated Results...**），或在终端运行 `nf-ephys export` / `python scripts/export_phy_results.py`，即可将人工核验后的脉冲、波形、ACG/ISI、四极管 4 通道 Clusterless Mark 以及可选外部 DLC/试次/TTL 行为学文件导出为 11 种官方下游格式：
+
+| 导出器 ID | 格式名称 | 采用官方库 |
+| :--- | :--- | :--- |
+| `nwb` | NWB 2.x (`.nwb`) | `pynwb`（`NWBFile`、`units`、可选 `behavior`/`ecephys`） |
+| `pynapple` | Pynapple `TsGroup` (`.npz` + TSV) | `pynapple` |
+| `ibl_alf` | IBL ALF / ONE 目录 | `phylib.io.alf.EphysAlfCreator`（非破坏性；支持稀疏/子集回退） |
+| `matlab` | 通用 MATLAB 结构体 (`.mat`) | `scipy.io.savemat`（含 1.8 GB v5 体积保护） |
+| `cellexplorer` | Buzsáki CellExplorer (`*.spikes.cellinfo.mat`) | `scipy.io.savemat` |
+| `hdf5` | 层级 HDF5 (`.h5`, gzip) | `h5py` |
+| `tabular` | Parquet / CSV / TSV / Excel QC | `pandas` + `pyarrow` + `openpyxl` |
+| `xarray_netcdf` | 分箱 `[time × unit]` 发放率张量 (`.nc`) | `xarray` + `netCDF4` |
+| `spikeinterface` | 核验后 `NpzSortingExtractor` + 可选 `SortingAnalyzer` | `spikeinterface` |
+| `neo` | `NeoMatlabIO` (`.mat`，装有 `nixio` 时同步输出 `.nix`) | `neo` |
+| `clusterless` | 四极管 4 通道峰幅值 Mark (`.npz` + JSON) | `numpy` + `phylib`（Deng et al. 2015） |
+
+- **用户自定义导出扩展**：将继承 `BaseExporter` 的 `*.py` 文件放入 `~/.phy/invivo_exporters/custom/`（或 `plugins/invivo_exporters/custom/`）即可自动被 Phy 弹窗与 CLI 发现。
+- **预设与保存钩子**：偏好配置保存在 `~/.phy/invivo_export_presets.json`；支持在弹窗内按需开启 `Ctrl+S`（`save_clustering`）自动导出与 `catalog.sqlite` 自动同步。
+- **旧版扁平分发同步**：已同步维护 `v1.x` 分支（并可生成传统 `invivo_ephys_preprocessing.zip`）。
+
 ---
 
 ## 10. 输出数据结构与文件规格说明

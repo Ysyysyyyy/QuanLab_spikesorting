@@ -5,6 +5,12 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 
 ## [Unreleased]
 
+### Added
+- **Pluggable Phy 2.1 Custom Export Plugin (`InVivoCustomExportPlugin`) & Headless CLI (`nf-ephys export` / `scripts/export_phy_results.py`)**:
+  - Added standalone `plugins/invivo_exporters/` package with 11 built-in official exporters (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`) plus dynamic `custom/*.py` discovery.
+  - Added 3-tab PyQt5 export dialog (`Ctrl+Shift+E`), optional `save_clustering` (`Ctrl+S`) auto-export hook, Tetrode 4-ch Clusterless Mark extraction, and optional external DLC / Trial Events / TTL attachments.
+  - Updated `install_phy_plugins.py` and `launch_phy.py`, wired `export/hooks.py` & `nf-ephys export`, and synced the flat-script `v1.x` branch.
+
 ### Changed
 - **Official `spikeinterface.curation` Unit Labeling**: Replaced the manual 4-term QC boolean mask in `postprocess/analyzer.py` with official `spikeinterface.curation.threshold_metrics_label_units` (default) plus optional `bombcell_label_units` and `unitrefine_label_units` modes via `PostprocessConfig.curation_method`.
 

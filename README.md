@@ -713,6 +713,28 @@ All 9 re-clustering shortcuts support **single-cluster** and **multi-cluster joi
 
 **Dynamic `ClusterView` Columns (`InVivoTetrodeMetricsPlugin`)**: `isi_viol` ($< 1.5\,\text{ms}$), `fr` (Hz), `t2p_ms` (trough-to-peak ms), `burst_idx` ($\text{mean}(\text{ACG}_{3\text{–}5\,\text{ms}}) / \text{mean}(\text{ACG}_{200\text{–}300\,\text{ms}})$), `cell_type` (`Pyr` / `Int` / `SUA` / `MUA`).
 
+### 9.1 Pluggable Custom Export Plugin & CLI (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
+
+Press **`Ctrl + Shift + E`** (or **File → Export Curated Results...**) inside Phy 2.1—or run `nf-ephys export` / `python scripts/export_phy_results.py` headlessly—to export curated spikes, waveforms, ACG/ISI, Tetrode 4-ch Clusterless marks, and optional external DLC/trial/TTL attachments into 11 official downstream formats:
+
+| Exporter ID | Format | Official Backend |
+| :--- | :--- | :--- |
+| `nwb` | NWB 2.x (`.nwb`) | `pynwb` (`NWBFile`, `units`, optional `behavior` / `ecephys`) |
+| `pynapple` | Pynapple `TsGroup` (`.npz` + TSV) | `pynapple` |
+| `ibl_alf` | IBL ALF / ONE directory | `phylib.io.alf.EphysAlfCreator` (non-destructive; sparse/subset fallback) |
+| `matlab` | General MATLAB struct (`.mat`) | `scipy.io.savemat` (with 1.8 GB v5 guard) |
+| `cellexplorer` | Buzsáki CellExplorer (`*.spikes.cellinfo.mat`) | `scipy.io.savemat` |
+| `hdf5` | Hierarchical HDF5 (`.h5`, gzip) | `h5py` |
+| `tabular` | Parquet / CSV / TSV / Excel QC | `pandas` + `pyarrow` + `openpyxl` |
+| `xarray_netcdf` | Binned `[time × unit]` firing-rate tensor (`.nc`) | `xarray` + `netCDF4` |
+| `spikeinterface` | Curated `NpzSortingExtractor` + optional `SortingAnalyzer` | `spikeinterface` |
+| `neo` | `NeoMatlabIO` (`.mat`, plus `.nix` if `nixio` installed) | `neo` |
+| `clusterless` | Tetrode 4-ch peak-amplitude Marks (`.npz` + JSON) | `numpy` + `phylib` (Deng et al. 2015) |
+
+- **Custom User Exporters**: Drop any `*.py` file subclassing `BaseExporter` into `~/.phy/invivo_exporters/custom/` (or `plugins/invivo_exporters/custom/`); it is automatically discovered in both the Phy GUI and CLI.
+- **Presets & Hooks**: Preferences are stored in `~/.phy/invivo_export_presets.json`; optional `Ctrl+S` auto-export (`save_clustering`) and SQLModel `catalog.sqlite` sync can be toggled in the dialog.
+- **Legacy `v1.x` Branch**: Flat-script distribution users can check out the synced `v1.x` branch (or use `invivo_ephys_preprocessing.zip`).
+
 ---
 
 ## 10. Output Directory Structure & File Specifications
