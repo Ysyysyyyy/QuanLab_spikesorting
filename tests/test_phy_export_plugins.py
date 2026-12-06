@@ -395,21 +395,126 @@ def test_live_controller_and_save_hook_reentrancy(tmp_path: Path, monkeypatch) -
         channel_positions=np.load(phy_dir / "channel_positions.npy"),
         channel_shanks=np.load(phy_dir / "channel_shanks.npy"),
     )
-    dummy_ctrl = SimpleNamespace(model=dummy_model, supervisor=_DummySupervisor())
+    dummy_ctrl = SimpleNamespace(model=dummy_model)
 
+    # Phy 2.1.0 attaches plugins BEFORE setting controller.supervisor
     plugin = InVivoCustomExportPlugin()
     plugin.attach_to_controller(dummy_ctrl)
+    assert not hasattr(dummy_ctrl, "supervisor")
+
+    dummy_ctrl.supervisor = _DummySupervisor()
+    emit("controller_ready", dummy_ctrl)
+    # Emitting gui_ready afterwards must not double-bind on_save_clustering
+    registered_actions = []
+    dummy_gui = SimpleNamespace(
+        file_actions=SimpleNamespace(add=lambda fn, **kw: registered_actions.append((fn, kw)))
+    )
+    emit("gui_ready", dummy_ctrl, dummy_gui)
+    assert len(registered_actions) == 1
+    assert registered_actions[0][1]["shortcut"] == "Ctrl+Shift+E"
 
     # Monkeypatch load_preset inside invivo_exporters to read our temp preset
     import invivo_exporters
+
+    call_count = 0
+    orig_run_export = invivo_exporters.run_export
+
+    def _counting_run_export(dataset, options, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_run_export(dataset, options, **kwargs)
+
     monkeypatch.setattr(invivo_exporters, "load_preset", lambda p=None: load_preset(preset_path))
+    monkeypatch.setattr(invivo_exporters, "run_export", _counting_run_export)
 
     emit("save_clustering", dummy_ctrl.supervisor, dummy_ctrl.supervisor.clustering.spike_clusters, {})
+    assert call_count == 1
     assert (tmp_path / "hook_out" / "tabular" / "units_summary.csv").is_file()
+
+    # Re-entrancy guard: when _is_exporting is True, save_clustering must be ignored
+    plugin._is_exporting = True
+    emit("save_clustering", dummy_ctrl.supervisor, dummy_ctrl.supervisor.clustering.spike_clusters, {})
+    assert call_count == 1
+    plugin._is_exporting = False
 
     # Test load_from_controller directly
     ds_live = load_from_controller(dummy_ctrl, ExportOptions(formats=["tabular"], sync_catalog=False))
     assert ds_live.unit_ids == [0, 1]
+
+
+def test_real_phy_template_controller_attach_and_save_hook(tmp_path: Path, monkeypatch, caplog) -> None:
+    """Verify real Phy 2.1.0 TemplateController attaches `InVivoCustomExportPlugin` with zero warnings."""
+    import logging
+
+    pytest.importorskip("phy")
+    from phy.apps.template.gui import TemplateController
+    import invivo_exporters
+    import invivo_exporters.base as base_mod
+
+    phy_dir, _, _, _ = _create_synthetic_phy_dir(tmp_path)
+    preset_path = tmp_path / "preset_real_phy.json"
+    out_dir = tmp_path / "real_phy_hook_out"
+    monkeypatch.setattr(base_mod, "DEFAULT_PRESET_PATH", preset_path)
+    save_preset(
+        ExportOptions(
+            formats=["tabular"],
+            output_dir=str(out_dir),
+            auto_export_on_save=True,
+            sync_catalog=False,
+        ),
+        preset_path,
+    )
+    monkeypatch.setattr(invivo_exporters, "load_preset", lambda p=None: load_preset(preset_path))
+
+    # Mirror ~/.phy/ layout: plugin file in phy_plugins/, sibling invivo_exporters/ outside it
+    import shutil
+
+    test_plugins_dir = tmp_path / "phy_plugins"
+    test_plugins_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PLUGINS_DIR / "invivo_export_plugins.py", test_plugins_dir / "invivo_export_plugins.py")
+    shutil.copytree(PLUGINS_DIR / "invivo_exporters", tmp_path / "invivo_exporters")
+
+    ctrl = None
+    try:
+        with caplog.at_level(logging.WARNING, logger="phy"):
+            ctrl = TemplateController(
+                dir_path=phy_dir,
+                dat_path=phy_dir / "recording.dat",
+                sample_rate=20000.0,
+                n_channels_dat=8,
+                dtype="int16",
+                plugins=["InVivoCustomExportPlugin"],
+                plugin_dirs=[str(test_plugins_dir)],
+                clear_cache=True,
+                clear_state=True,
+                enable_threading=False,
+            )
+
+        attached = list(getattr(ctrl, "attached_plugins", []))
+        assert "InVivoCustomExportPlugin" in attached
+        bad_warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "InVivoCustomExportPlugin" in rec.getMessage()
+            or "An error occurred when attaching plugin" in rec.getMessage()
+        ]
+        assert bad_warnings == [], f"Unexpected Phy plugin warnings: {bad_warnings}"
+
+        ds_live = load_from_controller(ctrl, ExportOptions(formats=["tabular"], sync_catalog=False))
+        assert ds_live.unit_ids == [0, 1]
+
+        ctrl.supervisor.save()
+        assert (out_dir / "tabular" / "units_summary.csv").is_file()
+    finally:
+        if ctrl is not None:
+            for h in getattr(ctrl, "_log_handlers", []):
+                logging.getLogger("phy").removeHandler(h)
+                try:
+                    h.close()
+                except OSError:
+                    pass
+            if getattr(ctrl, "model", None) is not None and hasattr(ctrl.model, "close"):
+                ctrl.model.close()
 
 
 def test_cli_export_list_and_headless_run(tmp_path: Path) -> None:
