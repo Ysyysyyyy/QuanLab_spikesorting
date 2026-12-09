@@ -626,3 +626,11 @@ output_phy_dir/
 1. **Phy 报错 `PermissionError: [WinError 32]`**：Windows 上残留 Phy 进程占用 `.npy` 内存映射锁；结束残留 Python 进程后改用 `python launch_phy.py "path/to/params.py"` 启动。
 2. **Phy 快捷键（`G`/`M`/`N`/`W`）无响应**：切换 Windows 输入法为纯英文（`ENG`）、关闭 `Caps Lock`，并点击 `ClusterView` 表格获取焦点。
 3. **`tridesclous2` 在 NumPy 1.x / Zarr 3.x 下报错**：`sort_silicon_probe.py` 与 `sort_continuous_tetrode.py` 已内置 `_si_numpy1_from_samples_compat()` 与 `save_array=False`，可直接规避。
+
+---
+## 桌面图形工作台（GUI Workbench — 免命令行全参数 + 多线程并发）
+
+可直接双击 **launch_gui.bat** 或运行 **python launch_gui.py** 启动 PyQt5 桌面工作台：
+- 覆盖全部 12 个脚本共 278 项参数（支持关键字搜索、预设保存/加载、文件/目录拖拽、一键浏览）
+- 支持多文件拖放批量排队与多任务并发执行（可设并发数、自动限制单任务 BLAS 线程、实时流式日志与一键停止）
+- 内置分选结果 QC 可视化（Per-Shank 产出统计、质控散点图、单单元波形/ISI/ACG/漂移图）与 2D 探针 / .plx 体检

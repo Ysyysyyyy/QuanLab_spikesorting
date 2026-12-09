@@ -630,3 +630,11 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`.github/PULL_REQUEST_TEMPLATE.md`
 1. **Phy `PermissionError: [WinError 32]` on Windows**: Close any lingering Python/Phy process locking `.npy` memmaps and launch via `python launch_phy.py "path/to/params.py"`.
 2. **Shortcuts (`G`/`M`/`N`/`W`) not working in Phy**: Switch Windows IME to English (`ENG`), turn off `Caps Lock`, and click inside `ClusterView`.
 3. **`tridesclous2` on NumPy 1.x / Zarr 3.x**: Handled automatically by `_si_numpy1_from_samples_compat()` and `save_array=False` in `sort_silicon_probe.py` and `sort_continuous_tetrode.py`.
+
+---
+## Desktop GUI Workbench (Zero-CLI Full-Parameter + Multi-Task Concurrent)
+
+Double-click **launch_gui.bat** or run **python launch_gui.py** to open the PyQt5 Desktop Workbench:
+- Exposes all 278 parameters across all 12 tools (search filter, JSON presets, drag-and-drop path pickers)
+- Multi-file drag-and-drop batch submission & concurrent subprocess queue with live streaming logs
+- Interactive Matplotlib QC Visualizer (per-shank yield, scatter plots, unit waveform/ISI/ACG/drift) + 2D probe & .plx inspector
