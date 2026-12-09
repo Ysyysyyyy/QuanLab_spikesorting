@@ -95,6 +95,13 @@ def _build_parser() -> argparse.ArgumentParser:
         add_help=False,
     )
 
+    # 9. nf-ephys gui (forwards to standalone scripts/launch_gui.py)
+    sub.add_parser(
+        "gui",
+        help="Launch the standalone PyQt5 Desktop Workbench GUI (all parameters, concurrent queue, QC visualizer).",
+        add_help=False,
+    )
+
     return parser
 
 
@@ -240,6 +247,17 @@ def main(argv: list[str] | None = None) -> int:
 
         _ensure_exporters_on_path()
         raise FileNotFoundError(f"Could not locate export_phy_results.py at {exp_script}")
+
+    if args.command == "gui":
+        resolver = PathResolver.from_env()
+        repo = resolver.repo_root or Path(__file__).resolve().parents[2]
+        gui_script = repo / "scripts" / "launch_gui.py"
+        if not gui_script.is_file():
+            raise FileNotFoundError(f"Could not locate launch_gui.py at {gui_script}")
+        import subprocess
+
+        proc = subprocess.run([sys.executable, str(gui_script), *unknown])
+        return int(proc.returncode)
 
     parser.print_help()
     return 1

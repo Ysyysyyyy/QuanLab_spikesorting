@@ -22,6 +22,7 @@
   - 新增 `highpass` / `bandpass` 滤波、`destripe`（IBL 空间去条纹）、`detect_and_remove_artifacts`（`saturation` / `envelope` + `artifact_method_kwargs`）及 `max_bad_channel_fraction` 熔断器（`allow_high_bad_fraction`）。
   - 新增官方 **SpyKING CIRCUS 2 (`spykingcircus2`)** 与 **Lupin (`lupin`)** 分选引擎，并加入 `amplitude_scalings`、`l1` 模板相似度及 `remove_redundant_units` 后处理。
 - **零回归遗产保护**：5 套切片/MClust 引擎（`src/neuroflow_ephys/engines/`）与 Phy 插件（`plugins/invivo_tetrode_plugins.py`）保持逐字节不变，通过适配器与 `scripts/` 兼容封装接入新体系。
+- **全参数多线程并发桌面工作台 GUI**（`scripts/launch_gui.py`、`scripts/launch_gui.bat`、`nf-ephys gui`）：独立 PyQt5 工作台，完整暴露全部 12 个工具的所有自定义参数，支持多文件拖放批量并发队列、实时流式日志以及 Matplotlib 分选 QC 与 2D 探针 / `.plx` 体检可视化（已同步至 `v1.x` 分支与老分发包 `invivo_ephys_preprocessing.zip`）。
 - **跨 Agent 工程规范**：新增 `AGENTS.md`、`CLAUDE.md` 与架构决策记录（`docs/adr/0001..0004.md`）；退役手工 `.zip` 打包，全面采用 `pip install -e .` 与 GitHub Releases（完整保留 `v1.0.0` 与 `v1.1.0` 标签）。
 
 ---
