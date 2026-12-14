@@ -638,3 +638,4 @@ Double-click **launch_gui.bat** or run **python launch_gui.py** to open the PyQt
 - Exposes all 278 parameters across all 12 tools (search filter, JSON presets, drag-and-drop path pickers)
 - Multi-file drag-and-drop batch submission & concurrent subprocess queue with live streaming logs
 - Interactive Matplotlib QC Visualizer (per-shank yield, scatter plots, unit waveform/ISI/ACG/drift) + 2D probe & .plx inspector
+- Supports **Custom Tetrode Channel Grouping** (`--channel-groups`, `--channel-index-base`, `--probe-file`, and GUI visual group editor for non-contiguous wiring like `1,2,4,5` via official ProbeInterface `.json`/`.prb`)

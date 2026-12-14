@@ -442,6 +442,11 @@ class ScriptParamForm(QWidget):
                 top_row.addWidget(btn_f)
                 top_row.addWidget(btn_d)
 
+            if p.name in ("--channel-groups", "--probe-file"):
+                btn_grp_ed = QPushButton("可视化编组...")
+                btn_grp_ed.clicked.connect(self._open_tetrode_group_editor)
+                top_row.addWidget(btn_grp_ed)
+
             getter = lambda w=le: (w.text().strip() or None) if not p.required else w.text().strip()
             setter = lambda v, w=le: w.setText("" if v is None else str(v))
 
@@ -474,6 +479,33 @@ class ScriptParamForm(QWidget):
         path = QFileDialog.getExistingDirectory(self, f"选择 {p.name} 目录", start_dir)
         if path:
             edit.setText(path)
+
+    def _open_tetrode_group_editor(self) -> None:
+        from .tetrode_group_editor import TetrodeGroupEditorDialog
+
+        vals = self.get_values()
+        dlg = TetrodeGroupEditorDialog(
+            initial_spec=str(vals.get("--channel-groups") or ""),
+            index_base=int(vals.get("--channel-index-base") or 0),
+            probe_file=str(vals.get("--probe-file") or ""),
+            parent=self,
+        )
+        if dlg.exec_():
+            if dlg.result_mode == "channel_groups":
+                self.set_values(
+                    {
+                        "--channel-groups": dlg.result_channel_groups or None,
+                        "--channel-index-base": dlg.result_index_base,
+                        "--probe-file": None,
+                    }
+                )
+            elif dlg.result_mode == "probe_file":
+                self.set_values(
+                    {
+                        "--probe-file": dlg.result_probe_file,
+                        "--channel-groups": None,
+                    }
+                )
 
     def _build_batch_panel(self, root_lay: QVBoxLayout) -> None:
         box = QGroupBox("批量多文件并发队列 (Batch Multi-File / Folder Queue — 支持直接拖入)")

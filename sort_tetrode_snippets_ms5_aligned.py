@@ -274,29 +274,37 @@ def generate_tetrode_positions(
     return np.array(positions, dtype=np.float32)
 
 
+def _import_tetrode_grouping():
+    """Import standalone `tetrode_grouping` across both flat `v1.x` and `neuroflow_ephys` layouts."""
+    try:
+        from neuroflow_ephys.probes import tetrode_grouping as tg  # type: ignore
+
+        return tg
+    except ImportError:
+        pass
+    here = Path(__file__).resolve().parent
+    for cand in (here, here.parents[3] / "scripts" if len(here.parents) > 3 else here):
+        if (cand / "tetrode_grouping.py").is_file():
+            cs = str(cand)
+            if cs not in sys.path:
+                sys.path.insert(0, cs)
+            import tetrode_grouping as tg  # type: ignore
+
+            return tg
+    raise ImportError("Could not locate tetrode_grouping.py")
+
+
 def create_tetrode_probegroup(
     n_channels: int = 64,
     pitch: float = 25.0,
     inter_tetrode_spacing: float = 300.0,
+    channel_groups: list[list[int]] | None = None,
 ) -> tuple[pi.Probe, pi.ProbeGroup]:
     """Create official ProbeInterface Probe & ProbeGroup for discrete multi-tetrode arrays."""
-    pos_arr = generate_tetrode_positions(
-        n_channels=n_channels,
-        pitch=pitch,
-        inter_tetrode_spacing=inter_tetrode_spacing,
-    )
-    shanks = np.array([ch // 4 for ch in range(n_channels)], dtype=np.int32)
-    probe = pi.Probe(ndim=2, si_units="um")
-    probe.set_contacts(
-        positions=pos_arr,
-        shapes="circle",
-        shape_params={"radius": 5.0},
-        shank_ids=shanks,
-    )
-    probe.set_device_channel_indices(np.arange(n_channels))
-    pg = pi.ProbeGroup()
-    pg.add_probe(probe)
-    return probe, pg
+    tg = _import_tetrode_grouping()
+    groups = channel_groups if channel_groups is not None else tg.default_tetrode_groups(n_channels)
+    layout = tg.build_snippet_phy_layout(groups, n_channels=n_channels, pitch=pitch, inter_tetrode_spacing=inter_tetrode_spacing)
+    return layout["probe"], layout["probegroup"]
 
 
 def read_plx_binary_header_info(plx_path: str | Path) -> dict[str, int]:
@@ -1567,8 +1575,7 @@ def build_official_sorting_analyzer(
     sparsity_mask = np.zeros((n_units, n_channels), dtype=bool)
     for r in unit_records:
         u_idx = int(r["phy_cid"])
-        t_idx = int(r["tetrode"]) - 1
-        sparsity_mask[u_idx, 4 * t_idx : 4 * t_idx + 4] = True
+        sparsity_mask[u_idx, r["phy_chans"]] = True
     sparsity = sc.ChannelSparsity(
         mask=sparsity_mask,
         unit_ids=sorting.unit_ids,
@@ -1652,6 +1659,7 @@ def _stream_100pct_phy_waveforms(
     n_total: int,
     n_pts: int,
     save_raw_copy: bool,
+    tetrode_ch_table: np.ndarray | None = None,
 ) -> None:
     """Stream 100% of aligned waveforms into `_phy_spikes_subset.waveforms.npy` via memmap."""
     sub_wf_path = phy_dir / "_phy_spikes_subset.waveforms.npy"
@@ -1695,7 +1703,10 @@ def _stream_100pct_phy_waveforms(
         for c_s in range(0, n_total, 100000):
             c_e = min(c_s + 100000, n_total)
             t_vec = sorted_tetrode_ids[c_s:c_e].astype(np.int32)
-            sub_ch_mmap[c_s:c_e] = (4 * t_vec[:, None] + np.arange(4, dtype=np.int32)[None, :]).astype(np.int32)
+            if tetrode_ch_table is not None:
+                sub_ch_mmap[c_s:c_e] = tetrode_ch_table[t_vec]
+            else:
+                sub_ch_mmap[c_s:c_e] = (4 * t_vec[:, None] + np.arange(4, dtype=np.int32)[None, :]).astype(np.int32)
     finally:
         close_mmap_safely(sub_ch_mmap)
         del sub_ch_mmap
@@ -1768,14 +1779,17 @@ def sort_tetrode_spikes_ms5_aligned(
     max_cluster_samples: int = 300000,
     max_threads: int | None = None,
     random_seed: int = 42,
+    probe_file: str | None = None,
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
 ) -> Path:
     """Run alignment-enhanced official MountainSort5 + SpikeInterface tetrode snippet sorting pipeline."""
     plx_path = Path(plx_path).resolve()
     target_output_dir = Path(output_dir).resolve()
     if not plx_path.exists():
         raise FileNotFoundError(f"Input PLX file not found: {plx_path}")
-    if n_channels <= 0 or n_channels % 4 != 0:
-        raise ValueError(f"--n-channels must be a positive multiple of 4, got {n_channels}.")
+    if n_channels <= 0 or (not probe_file and not channel_groups and n_channels % 4 != 0):
+        raise ValueError(f"--n-channels must be a positive multiple of 4 (unless custom grouping is given), got {n_channels}.")
     if scheme3_memory_blocks < 0:
         raise ValueError(f"--scheme3-memory-blocks must be >= 0, got {scheme3_memory_blocks}.")
     if large_cluster_classifier not in ("knn", "ms5"):
@@ -1783,7 +1797,21 @@ def sort_tetrode_spikes_ms5_aligned(
             f"--large-cluster-classifier must be 'knn' or 'ms5', got {large_cluster_classifier!r}."
         )
 
-    car_groups_list, chan_to_car_group = parse_online_car_groups(online_car_groups, n_channels=n_channels)
+    tg = _import_tetrode_grouping()
+    tetrode_groups, _ = tg.resolve_tetrode_groups(
+        n_channels=n_channels,
+        probe_file=probe_file,
+        channel_groups=channel_groups,
+        channel_index_base=channel_index_base,
+        min_group_size=2,
+        max_group_size=4,
+        pitch=probe_pitch,
+    )
+    layout = tg.build_snippet_phy_layout(tetrode_groups, n_channels=n_channels, pitch=probe_pitch)
+    tetrode_slots = layout["tetrode_slots"]
+    n_channels_eff = int(layout["n_channels_eff"])
+
+    car_groups_list, chan_to_car_group = parse_online_car_groups(online_car_groups, n_channels=n_channels_eff)
 
     target_output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_parent = target_output_dir.parent
@@ -1792,7 +1820,7 @@ def sort_tetrode_spikes_ms5_aligned(
     setup_pipeline_logging(log_file=log_path)
 
     t_start = time.time()
-    n_tetrodes = n_channels // 4
+    n_tetrodes = len(tetrode_groups)
     selected_tetrodes = parse_tetrode_selection(tetrodes_spec, n_tetrodes=n_tetrodes)
     export_all_waveforms = bool(all_waveforms or waveform_samples_per_cluster <= 0)
 
@@ -1802,6 +1830,8 @@ def sort_tetrode_spikes_ms5_aligned(
     logger.info(f"  Input PLX        : {plx_path}")
     logger.info(f"  Output directory : {target_output_dir}")
     logger.info(f"  Selected tetrodes: {sorted(selected_tetrodes)} ({len(selected_tetrodes)}/{n_tetrodes})")
+    if probe_file or channel_groups:
+        logger.info(f"  Custom grouping  : {tetrode_groups} (source={'probe_file' if probe_file else f'channel_groups base={channel_index_base}'})")
     logger.info(f"  Edge pad mode    : {edge_pad_mode} | Spline oversample: {align_oversample}x")
     logger.info(f"  Baseline zeroing : {'Enabled' if subtract_baseline else 'Disabled'}")
     logger.info(f"  Wire MAD norm    : {'Enabled (feature-space only)' if normalize_wires else 'Disabled'}")
@@ -2003,23 +2033,30 @@ def _execute_aligned_pipeline(
         if tetrode_num not in selected_tetrodes:
             continue
 
-        phys_chans = [4 * t_idx + 1 + w for w in range(4)]
-        phy_chans = [4 * t_idx + w for w in range(4)]
+        slot = tetrode_slots[t_idx]
+        phy_chans = list(slot["phy_chans_4"])
+        slot_phys_chans = list(slot["slot_phys_chans"])
+        phys_chans = [ch for ch in slot_phys_chans if ch is not None]
         if any(ch not in chan_to_spike_idx for ch in phys_chans):
-            logger.info(f"  Tetrode {tetrode_num:2d}/{n_tetrodes}: Missing channel stream. Skipping.")
+            logger.info(f"  Tetrode {tetrode_num:2d}/{n_tetrodes} (phys {phys_chans}): Missing channel stream. Skipping.")
             continue
 
-        wire_spike_indices = [chan_to_spike_idx[ch] for ch in phys_chans]
-        wire_counts = [reader.spike_count(0, 0, idx) for idx in wire_spike_indices]
+        wire_spike_indices = [chan_to_spike_idx[ch] if ch is not None else None for ch in slot_phys_chans]
+        wire_counts = [reader.spike_count(0, 0, idx) if idx is not None else 0 for idx in wire_spike_indices]
         if max(wire_counts) == 0:
             logger.info(f"  Tetrode {tetrode_num:2d}/{n_tetrodes}: Silent (0 events).")
             continue
 
         raw_timestamps = [
-            np.asarray(reader.get_spike_timestamps(0, 0, idx), dtype=np.int64) for idx in wire_spike_indices
+            np.asarray(reader.get_spike_timestamps(0, 0, idx), dtype=np.int64)
+            if idx is not None
+            else np.zeros(0, dtype=np.int64)
+            for idx in wire_spike_indices
         ]
-        is_synced = len(set(wire_counts)) == 1 and all(
-            np.array_equal(raw_timestamps[0], raw_timestamps[w]) for w in range(1, 4)
+        is_synced = (
+            all(idx is not None for idx in wire_spike_indices)
+            and len(set(wire_counts)) == 1
+            and all(np.array_equal(raw_timestamps[0], raw_timestamps[w]) for w in range(1, 4))
         )
         if is_synced:
             t_timestamps = raw_timestamps[0].copy()
@@ -2050,10 +2087,17 @@ def _execute_aligned_pipeline(
         pre_pts = min(num_points_pre_thr, 16)
 
         try:
-            wire_gains_uv = [get_channel_gain_to_uv(reader, idx, plx_version) for idx in wire_spike_indices]
+            wire_gains_uv = [
+                get_channel_gain_to_uv(reader, idx, plx_version) if idx is not None else 1.0
+                for idx in wire_spike_indices
+            ]
             ensure_reader_memmap(reader)
             for w in range(4):
-                wire_raw = reader.get_spike_raw_waveforms(0, 0, wire_spike_indices[w]).squeeze(axis=1)
+                w_idx = wire_spike_indices[w]
+                if w_idx is None:
+                    t_waveforms_4ch[:, :, w] = 0.0
+                    continue
+                wire_raw = reader.get_spike_raw_waveforms(0, 0, w_idx).squeeze(axis=1)
                 if wire_raw.shape[1] != num_points_wave:
                     raise ValueError(
                         f"Tetrode {tetrode_num} wire {w}: waveform len {wire_raw.shape[1]} != header {num_points_wave}"
@@ -2374,8 +2418,10 @@ def _execute_aligned_pipeline(
         n_total_samples = max(n_total_samples, int(round(rec_duration_sec * eff_fs)))
     np.clip(spike_times, 0, n_total_samples - 1, out=spike_times)
 
-    probe, probegroup = create_tetrode_probegroup(n_channels=n_channels, pitch=probe_pitch)
-    channel_shanks = probe.shank_ids.astype(np.int32)
+    probe = layout["probe"]
+    probegroup = layout["probegroup"]
+    channel_shanks = layout["channel_shanks"]
+    tetrode_ch_table = np.array([s["phy_chans_4"] for s in tetrode_slots], dtype=np.int32)
 
     if export_all_waveforms:
         sa_wf_max = max(r["n_spikes"] for r in unit_records) if n_total <= 250000 else 2000
@@ -2392,7 +2438,7 @@ def _execute_aligned_pipeline(
         sorted_local_indices=sorted_local_indices,
         unit_records=unit_records,
         temp_buffer_dir=temp_buffer_dir,
-        n_channels=n_channels,
+        n_channels=n_channels_eff,
         n_pts=num_points_wave,
         effective_pre_thr=effective_pre_thr,
         sampling_rate=eff_fs,
@@ -2436,6 +2482,7 @@ def _execute_aligned_pipeline(
             n_total=n_total,
             n_pts=num_points_wave,
             save_raw_copy=save_full_waveforms,
+            tetrode_ch_table=tetrode_ch_table,
         )
     elif save_full_waveforms:
         raw_mmap = np.lib.format.open_memmap(
@@ -2604,6 +2651,10 @@ def _execute_aligned_pipeline(
         "parameters": {
             "n_channels": n_channels,
             "tetrodes": sorted(selected_tetrodes),
+            "tetrode_channel_groups": tetrode_groups,
+            "probe_file": probe_file,
+            "channel_groups": channel_groups,
+            "channel_index_base": channel_index_base,
             "probe_pitch_um": probe_pitch,
             "npca_per_channel": npca_per_channel,
             "npca_per_subdivision": npca_per_subdivision,
@@ -2725,6 +2776,9 @@ def main() -> None:
     parser.add_argument("--max-cluster-samples", type=int, default=300000, help="Max spikes clustered natively by isosplit6 before large-cluster classifier extension.")
     parser.add_argument("--max-threads", type=int, default=None, help="Maximum BLAS/OpenMP/KNN threads.")
     parser.add_argument("--random-seed", type=int, default=42, help="Random seed for reproducible uniform waveform sampling.")
+    parser.add_argument("--probe-file", type=str, default=None, help="Optional official ProbeInterface .json or .prb file defining custom tetrode channel groups.")
+    parser.add_argument("--channel-groups", type=str, default=None, help="Optional custom tetrode channel groups e.g. '1,2,4,5;0,3,6,7'.")
+    parser.add_argument("--channel-index-base", type=int, default=0, choices=[0, 1], help="Channel index base for --channel-groups (0 for 0-based, 1 for Plexon 1-based).")
 
     args = parser.parse_args()
     try:
@@ -2765,6 +2819,9 @@ def main() -> None:
             max_cluster_samples=args.max_cluster_samples,
             max_threads=args.max_threads,
             random_seed=args.random_seed,
+            probe_file=args.probe_file,
+            channel_groups=args.channel_groups,
+            channel_index_base=args.channel_index_base,
         )
     except Exception as exc:
         logger.error(f"Fatal unhandled pipeline error: {exc}", exc_info=True)

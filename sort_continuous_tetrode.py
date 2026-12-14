@@ -187,59 +187,31 @@ def create_continuous_tetrode_probe(
     pitch: float = 25.0,
     inter_tetrode_spacing: float = 300.0,
     probe_file: str | None = None,
-) -> Probe:
-    """Create or load multi-tetrode probe geometry grouped by shanks.
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
+):
+    """Create or load official ProbeInterface Probe / ProbeGroup for tetrodes."""
+    import tetrode_grouping as tg
 
-    Parameters
-    ----------
-    n_channels : int
-        Total recording channel count (must be divisible by 4 unless custom probe_file is provided).
-    pitch : float
-        Inter-contact spacing within each tetrode bundle (um).
-    inter_tetrode_spacing : float
-        Spatial separation between distinct tetrodes (um).
-    probe_file : str or None
-        Optional path to a custom ProbeInterface `.json` or `.prb` file.
-    """
     if probe_file:
-        p_obj = Path(probe_file)
-        if not p_obj.exists():
-            raise FileNotFoundError(f"Custom probe file not found: {probe_file}")
-        p_str = str(p_obj)
-        pg = read_prb(p_str) if p_str.lower().endswith(".prb") else read_probeinterface(p_str)
-        probe = pg.probes[0]
-        if probe.shank_ids is None and n_channels % 4 == 0:
-            probe.set_shank_ids(np.arange(probe.get_contact_count(), dtype=np.int32) // 4)
-        return probe
+        pg = tg.load_probegroup_from_file(probe_file)
+        if len(pg.probes) == 1:
+            probe = pg.probes[0]
+            if probe.shank_ids is None and n_channels % 4 == 0:
+                probe.set_shank_ids(np.arange(probe.get_contact_count(), dtype=np.int32) // 4)
+            return probe
+        return pg
 
-    if n_channels % 4 != 0:
-        raise ValueError(f"Tetrode channel count must be divisible by 4, got {n_channels}.")
-
-    n_tetrodes = n_channels // 4
-    positions = []
-    shank_ids = []
-
-    for t in range(n_tetrodes):
-        y_base = t * inter_tetrode_spacing
-        # 4 wires in diamond/square layout
-        positions.extend([
-            [0.0, y_base],
-            [pitch, y_base],
-            [0.0, y_base + pitch],
-            [pitch, y_base + pitch],
-        ])
-        shank_ids.extend([t, t, t, t])
-
-    probe = Probe(ndim=2)
-    probe.set_contacts(
-        positions=np.array(positions, dtype=np.float32),
-        shapes="circle",
-        shape_params={"radius": 5.0},
-        shank_ids=np.array(shank_ids, dtype=np.int32),
+    _, pg = tg.resolve_tetrode_groups(
+        n_channels=n_channels,
+        channel_groups=channel_groups,
+        channel_index_base=channel_index_base,
+        min_group_size=2,
+        max_group_size=None,
+        pitch=pitch,
+        inter_tetrode_spacing=inter_tetrode_spacing,
     )
-    probe.create_auto_shape(probe_type="rect")
-    probe.set_device_channel_indices(np.arange(n_channels))
-    return probe
+    return pg
 
 
 def _parse_channel_selection(rec: si.BaseRecording, spec: str) -> list:
@@ -513,6 +485,8 @@ def run_continuous_tetrode_sorting_pipeline(
     probe_pitch: float = 25.0,
     inter_tetrode_spacing: float = 300.0,
     probe_file: str | None = None,
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
     sorter: str = "kilosort4",
     ms5_scheme: str = "1",
     detect_sign: int = -1,
@@ -611,20 +585,29 @@ def run_continuous_tetrode_sorting_pipeline(
 
     # 2. Attach Tetrode Probe Geometry
     logger.info("--- Stage 2: Attaching 4-Channel Tetrode Geometry (Shank-Grouped) ---")
-    probe = create_continuous_tetrode_probe(
+    probe_or_pg = create_continuous_tetrode_probe(
         n_channels=num_ch,
         pitch=probe_pitch,
         inter_tetrode_spacing=inter_tetrode_spacing,
         probe_file=probe_file,
+        channel_groups=channel_groups,
+        channel_index_base=channel_index_base,
     )
-    res = rec.set_probe(probe)
+    from probeinterface import ProbeGroup as _PIProbeGroup
+
+    if isinstance(probe_or_pg, _PIProbeGroup):
+        group_mode = "by_probe" if len(probe_or_pg.probes) > 1 else "by_shank"
+        res = rec.set_probegroup(probe_or_pg, group_mode=group_mode)
+    else:
+        group_mode = "by_shank" if probe_or_pg.shank_ids is not None else "by_probe"
+        res = rec.set_probe(probe_or_pg, group_mode=group_mode)
     if res is not None:
         rec = res
-    # Ensure both "group" and "shank_id" properties exist for multi-sorter compatibility
-    if probe.shank_ids is not None:
-        rec.set_property("group", probe.shank_ids)
-        rec.set_property("shank_id", probe.shank_ids)
-    n_shanks = len(np.unique(probe.shank_ids)) if probe.shank_ids is not None else (num_ch // 4)
+    if "group" in rec.get_property_keys():
+        rec.set_property("shank_id", rec.get_property("group"))
+        n_shanks = len(np.unique(rec.get_property("group")))
+    else:
+        n_shanks = num_ch // 4
     logger.info(f"  Attached probe with {n_shanks} isolated tetrode shanks (pitch: {probe_pitch} um).")
 
     # 3. Preprocessing (Phase Shift -> Notch -> Bandpass -> Channel Check -> CAR/CMR)
@@ -1013,6 +996,8 @@ def main() -> None:
     probe_grp.add_argument("--probe-pitch", type=float, default=25.0, help="Inter-contact spacing within tetrode bundle (um).")
     probe_grp.add_argument("--inter-tetrode-spacing", type=float, default=300.0, help="Distance between distinct tetrodes (um).")
     probe_grp.add_argument("--probe-file", type=str, default=None, help="Optional custom probe file (.json or .prb) overriding default tetrode layout.")
+    probe_grp.add_argument("--channel-groups", type=str, default=None, help="Optional custom tetrode channel groups e.g. '1,2,4,5;0,3,6,7'.")
+    probe_grp.add_argument("--channel-index-base", type=int, default=0, choices=[0, 1], help="Channel index base for --channel-groups (0 or 1).")
 
     pre_grp = parser.add_argument_group("Preprocessing")
     pre_grp.add_argument("--freq-min", type=float, default=300.0, help="Bandpass high-pass cutoff frequency (Hz).")
@@ -1066,6 +1051,8 @@ def main() -> None:
         probe_pitch=args.probe_pitch,
         inter_tetrode_spacing=args.inter_tetrode_spacing,
         probe_file=args.probe_file,
+        channel_groups=args.channel_groups,
+        channel_index_base=args.channel_index_base,
         sorter=args.sorter,
         ms5_scheme=args.ms5_scheme,
         detect_sign=args.detect_sign,

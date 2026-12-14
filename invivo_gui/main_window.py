@@ -37,6 +37,7 @@ from PyQt5.QtWidgets import (
 from .job_manager import JOB_CANCELLED, JOB_DONE, JOB_FAILED, JOB_QUEUED, JOB_RUNNING, JobQueueManager
 from .param_form import ScriptParamForm
 from .spec_loader import ScriptSpec, build_batch_jobs, discover_all_script_specs, resolve_scripts_root
+from .tetrode_group_editor import TetrodeGroupEditorWidget
 from .visualizers import ProbeAndFilePreviewWidget, SortingQCVisualizerWidget
 
 _SETTINGS_PATH = Path.home() / ".phy" / "invivo_gui_settings.json"
@@ -189,9 +190,15 @@ class InVivoWorkbenchWindow(QMainWindow):
         self.qc_widget.export_results_requested.connect(self._jump_to_export_for_dir)
         self.tabs.addTab(self.qc_widget, "3. 分选结果 QC 可视化")
 
-        # Tab 4: Probe & PLX Inspector
+        # Tab 4: Probe Group Editor & PLX Inspector
+        tab4_tabs = QTabWidget()
+        self.group_editor = TetrodeGroupEditorWidget(show_apply_buttons=True)
+        self.group_editor.apply_channel_groups_requested.connect(self._apply_channel_groups_to_form)
+        self.group_editor.apply_probe_file_requested.connect(self._apply_probe_file_to_form)
         self.probe_widget = ProbeAndFilePreviewWidget()
-        self.tabs.addTab(self.probe_widget, "4. 探针几何与 .plx 体检")
+        tab4_tabs.addTab(self.group_editor, "自定义 Tetrode 通道分组编辑器")
+        tab4_tabs.addTab(self.probe_widget, "2D 探针预览与 .plx 录前体检")
+        self.tabs.addTab(tab4_tabs, "4. 通道分组与 .plx 体检")
 
         # Select last or first tool
         last_id = settings.get("last_script_id")
@@ -439,6 +446,24 @@ class InVivoWorkbenchWindow(QMainWindow):
         if frm is not None:
             self.probe_widget.sync_from_form_values(frm.spec.id, frm.get_values())
         self.tabs.setCurrentIndex(3)
+
+    def _apply_channel_groups_to_form(self, spec: str, index_base: int) -> None:
+        frm = self._current_form()
+        if frm is not None:
+            frm.set_values(
+                {
+                    "--channel-groups": spec or None,
+                    "--channel-index-base": index_base,
+                    "--probe-file": None,
+                }
+            )
+            self.tabs.setCurrentIndex(0)
+
+    def _apply_probe_file_to_form(self, probe_path: str) -> None:
+        frm = self._current_form()
+        if frm is not None:
+            frm.set_values({"--probe-file": probe_path, "--channel-groups": None})
+            self.tabs.setCurrentIndex(0)
 
     def _on_job_added(self, job_id: int) -> None:
         rec = self.job_manager.get_job(job_id)

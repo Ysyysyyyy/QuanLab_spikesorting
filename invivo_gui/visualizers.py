@@ -315,26 +315,65 @@ def build_probe_preview_coords(
     probe_pitch: float = 25.0,
     inter_tetrode_spacing: float = 300.0,
     probe_file: Path | None = None,
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, str]:
     """Generate 2D `(x_um, y_um)` and group IDs for Tetrode, Silicon, or custom `.json`/`.prb` probes."""
-    if probe_file is not None and probe_file.is_file() and probe_file.suffix.lower() == ".json":
+    if probe_file is not None and probe_file.is_file():
         try:
-            raw = json.loads(probe_file.read_text(encoding="utf-8"))
-            probes = raw.get("probes", [raw]) if isinstance(raw, dict) else [raw]
+            import probeinterface as pi
+
+            p_str = str(probe_file)
+            pg = pi.read_prb(p_str) if p_str.lower().endswith(".prb") else pi.read_probeinterface(p_str)
             pts: list[list[float]] = []
             grps: list[int] = []
-            for p_idx, pr in enumerate(probes):
-                pos = pr.get("contact_positions", [])
-                sh = pr.get("shank_ids") or [p_idx] * len(pos)
+            for p_idx, pr in enumerate(pg.probes):
+                pos = pr.contact_positions
+                sh = pr.shank_ids if getattr(pr, "shank_ids", None) is not None else [p_idx] * len(pos)
                 for xy, s in zip(pos, sh):
                     pts.append([float(xy[0]), float(xy[1])])
-                    grps.append(int(s) if str(s).isdigit() else p_idx)
+                    grps.append(int(s) if str(s).lstrip("-").isdigit() else p_idx)
             if pts:
-                return np.array(pts, dtype=np.float64), np.array(grps, dtype=np.int32), f"Custom JSON: {probe_file.name}"
+                return (
+                    np.array(pts, dtype=np.float64),
+                    np.array(grps, dtype=np.int32),
+                    f"Custom Probe: {probe_file.name} ({len(pg.probes)} probe(s))",
+                )
         except Exception:
             pass
 
     n_ch = max(1, int(n_channels))
+    if probe_kind == "tetrode" and channel_groups and channel_groups.strip():
+        try:
+            import sys as _sys
+
+            here = Path(__file__).resolve().parent
+            for cand in (here.parent, here.parents[1] / "scripts" if len(here.parents) > 1 else here.parent):
+                if (cand / "tetrode_grouping.py").is_file() and str(cand) not in _sys.path:
+                    _sys.path.insert(0, str(cand))
+                    break
+            import tetrode_grouping as tg  # type: ignore
+
+            groups, pg = tg.resolve_tetrode_groups(
+                n_channels=n_ch,
+                channel_groups=channel_groups,
+                channel_index_base=channel_index_base,
+                pitch=probe_pitch,
+                inter_tetrode_spacing=inter_tetrode_spacing,
+            )
+            pts_l = []
+            grps_l = []
+            for g_idx, pr in enumerate(pg.probes):
+                for xy in pr.contact_positions:
+                    pts_l.append([float(xy[0]), float(xy[1])])
+                    grps_l.append(g_idx)
+            return (
+                np.array(pts_l, dtype=np.float64),
+                np.array(grps_l, dtype=np.int32),
+                f"Custom Tetrode Groups ({len(groups)} tetrodes)",
+            )
+        except Exception:
+            pass
     if probe_kind == "tetrode":
         n_tet = max(1, n_ch // 4)
         n_total = n_tet * 4
@@ -839,12 +878,17 @@ class ProbeAndFilePreviewWidget(QWidget):
         pf_row.addWidget(self.ed_probe_file, 1)
         pf_row.addWidget(btn_pf)
 
+        self.ed_channel_groups = QLineEdit()
+        self.ed_channel_groups.setPlaceholderText("可选自定义分组 e.g. 1,2,4,5;0,3,6,7")
+        self.ed_channel_groups.textChanged.connect(self.redraw_probe)
+
         form.addRow("探针类型:", self.cb_kind)
         form.addRow("硅探针排列:", self.cb_type)
         form.addRow("通道数:", self.sp_nch)
         form.addRow("电极间距 (um):", self.sp_pitch)
         form.addRow("Tetrode 间距 (um):", self.sp_spacing)
         form.addRow("自定义探针:", pf_row)
+        form.addRow("自定义分组:", self.ed_channel_groups)
         l_lay.addLayout(form)
 
         self.probe_fig = self._Figure(figsize=(5.5, 4.0), dpi=100)
@@ -893,6 +937,9 @@ class ProbeAndFilePreviewWidget(QWidget):
             self.sp_spacing.setValue(int(float(values["--inter-tetrode-spacing"])))
         if values.get("--probe-file"):
             self.ed_probe_file.setText(str(values["--probe-file"]))
+        else:
+            self.ed_probe_file.clear()
+        self.ed_channel_groups.setText(str(values.get("--channel-groups") or ""))
         self.redraw_probe()
 
     def _pick_probe_file(self) -> None:
@@ -910,6 +957,7 @@ class ProbeAndFilePreviewWidget(QWidget):
             probe_pitch=float(self.sp_pitch.value()),
             inter_tetrode_spacing=float(self.sp_spacing.value()),
             probe_file=pf,
+            channel_groups=self.ed_channel_groups.text().strip() or None,
         )
         self.probe_fig.clear()
         ax = self.probe_fig.add_subplot(1, 1, 1)

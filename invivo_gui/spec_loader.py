@@ -273,6 +273,8 @@ def _auto_assign_group(name: str) -> str:
             "probe-pitch",
             "probe-file",
             "probe-type",
+            "channel-groups",
+            "channel-index-base",
             "stream-id",
             "binary-dtype",
             "gain-to-uv",

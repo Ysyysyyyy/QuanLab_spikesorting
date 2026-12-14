@@ -123,6 +123,26 @@ def setup_pipeline_logging(log_file: Path | None = None) -> None:
 setup_pipeline_logging()
 
 
+def _import_tetrode_grouping():
+    """Import standalone `tetrode_grouping` across both flat `v1.x` and `neuroflow_ephys` layouts."""
+    try:
+        from neuroflow_ephys.probes import tetrode_grouping as tg  # type: ignore
+
+        return tg
+    except ImportError:
+        pass
+    here = Path(__file__).resolve().parent
+    for cand in (here, here.parents[3] / "scripts" if len(here.parents) > 3 else here):
+        if (cand / "tetrode_grouping.py").is_file():
+            cs = str(cand)
+            if cs not in sys.path:
+                sys.path.insert(0, cs)
+            import tetrode_grouping as tg  # type: ignore
+
+            return tg
+    raise ImportError("Could not locate tetrode_grouping.py")
+
+
 def generate_tetrode_positions(n_channels: int = 64, pitch: float = 25.0) -> np.ndarray:
     """Generate 2D spatial coordinates for multi-tetrode arrays."""
     positions = []
@@ -709,6 +729,9 @@ def sort_tetrode_spikes_mountainsort5(
     recording_duration_sec: float | None = None,
     max_threads: int | None = None,
     random_seed: int = 42,
+    probe_file: str | None = None,
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
 ) -> Path:
     """Run authentic 4-channel multi-wire tetrode sorting using MountainSort 5 core algorithms.
 
@@ -780,8 +803,21 @@ def sort_tetrode_spikes_mountainsort5(
 
     np.random.seed(random_seed)
 
-    if n_channels % 4 != 0:
-        raise ValueError(f"n_channels ({n_channels}) must be an exact multiple of 4 for tetrode processing.")
+    if n_channels <= 0 or (not probe_file and not channel_groups and n_channels % 4 != 0):
+        raise ValueError(f"n_channels ({n_channels}) must be an exact multiple of 4 unless custom grouping is given.")
+    tg = _import_tetrode_grouping()
+    tetrode_groups, _ = tg.resolve_tetrode_groups(
+        n_channels=n_channels,
+        probe_file=probe_file,
+        channel_groups=channel_groups,
+        channel_index_base=channel_index_base,
+        min_group_size=2,
+        max_group_size=4,
+        pitch=probe_pitch,
+    )
+    layout = tg.build_snippet_phy_layout(tetrode_groups, n_channels=n_channels, pitch=probe_pitch)
+    tetrode_slots = layout["tetrode_slots"]
+    n_channels_eff = int(layout["n_channels_eff"])
 
     plx_path = Path(plx_path).resolve()
     target_output_dir = Path(output_dir).resolve()
@@ -953,7 +989,7 @@ def _execute_sorting_pipeline(
             "This pipeline processes raw unclassified waveforms (unit_id == 0) for unbiased offline sorting."
         )
 
-    n_tetrodes = n_channels // 4
+    n_tetrodes = len(tetrode_groups)
     logger.info(f"    Mapped {len(chan_to_spike_idx)} physical channels to unclassified snippet streams.")
     logger.info(f"    Configuring {n_tetrodes} physical tetrode bundles (4 wires each)...")
 
@@ -984,30 +1020,30 @@ def _execute_sorting_pipeline(
 
     for t_idx in range(n_tetrodes):
         tetrode_num = t_idx + 1
-        # Physical channels for Tetrode k (1-indexed: 4k-3, 4k-2, 4k-1, 4k)
-        phys_chans = [4 * t_idx + 1 + w for w in range(4)]
-        # Corresponding zero-indexed channel indices for Phy (0..63)
-        phy_chans = [4 * t_idx + w for w in range(4)]
+        slot = tetrode_slots[t_idx]
+        phy_chans = list(slot["phy_chans_4"])
+        slot_phys_chans = list(slot["slot_phys_chans"])
+        phys_chans = [ch for ch in slot_phys_chans if ch is not None]
 
-        # Check availability of spike streams for all 4 wires
+        # Check availability of spike streams for all active wires
         available_wires = [ch for ch in phys_chans if ch in chan_to_spike_idx]
-        if len(available_wires) < 4:
+        if len(available_wires) < len(phys_chans):
             logger.info(
                 f"    Tetrode {tetrode_num:2d}/{n_tetrodes} (phys channels {phys_chans}): "
-                f"Incomplete channel group ({len(available_wires)}/4 wires present). Skipping."
+                f"Incomplete channel group ({len(available_wires)}/{len(phys_chans)} wires present). Skipping."
             )
             continue
 
-        wire_spike_indices = [chan_to_spike_idx[ch] for ch in phys_chans]
-        wire_spike_counts = [reader.spike_count(0, 0, idx) for idx in wire_spike_indices]
+        wire_spike_indices = [chan_to_spike_idx[ch] if ch is not None else None for ch in slot_phys_chans]
+        wire_spike_counts = [reader.spike_count(0, 0, idx) if idx is not None else 0 for idx in wire_spike_indices]
 
         if max(wire_spike_counts) == 0:
-            logger.info(f"    Tetrode {tetrode_num:2d}/{n_tetrodes}: Silent (0 spikes across all 4 wires).")
+            logger.info(f"    Tetrode {tetrode_num:2d}/{n_tetrodes}: Silent (0 spikes across active wires).")
             continue
 
         # --- Multi-Wire Timestamp Matching & Order Verification (P0/P1 Resolution) ---
         raw_timestamps = [
-            reader.get_spike_timestamps(0, 0, idx).astype(np.int64)
+            reader.get_spike_timestamps(0, 0, idx).astype(np.int64) if idx is not None else np.zeros(0, dtype=np.int64)
             for idx in wire_spike_indices
         ]
         # Verify timestamp monotonicity and report any duplicate ticks per wire
@@ -1029,7 +1065,8 @@ def _execute_sorting_pipeline(
 
         # Check for strict timestamp synchronization across all 4 wires
         is_fully_synchronized = (
-            len(raw_timestamps[0]) == len(raw_timestamps[1]) == len(raw_timestamps[2]) == len(raw_timestamps[3])
+            all(idx is not None for idx in wire_spike_indices)
+            and len(raw_timestamps[0]) == len(raw_timestamps[1]) == len(raw_timestamps[2]) == len(raw_timestamps[3])
             and np.array_equal(raw_timestamps[0], raw_timestamps[1])
             and np.array_equal(raw_timestamps[0], raw_timestamps[2])
             and np.array_equal(raw_timestamps[0], raw_timestamps[3])
@@ -1067,28 +1104,32 @@ def _execute_sorting_pipeline(
                             ts_w[i] = ts_w[i - 1] + 1
                     raw_timestamps[w] = ts_w
 
-            # Rigorous monotonic intersection of timestamps across all 4 wires
-            common_ts = raw_timestamps[0]
-            for w in range(1, 4):
+            # Rigorous monotonic intersection of timestamps across active wires
+            active_wire_slots = [w for w, idx in enumerate(wire_spike_indices) if idx is not None]
+            common_ts = raw_timestamps[active_wire_slots[0]]
+            for w in active_wire_slots[1:]:
                 common_ts = np.intersect1d(common_ts, raw_timestamps[w])
 
             n_common = len(common_ts)
-            max_orig = max(len(ts) for ts in raw_timestamps)
+            max_orig = max(len(raw_timestamps[w]) for w in active_wire_slots)
             match_pct = (n_common / max_orig * 100.0) if max_orig > 0 else 0.0
 
             logger.warning(
                 f"    Tetrode {tetrode_num:2d}/{n_tetrodes}: Independent trigger mismatch! "
-                f"Raw counts: [{counts_str}] -> Synchronized 4-wire events: {n_common:,} ({match_pct:.2f}% match rate)."
+                f"Raw counts: [{counts_str}] -> Synchronized {len(active_wire_slots)}-wire events: {n_common:,} ({match_pct:.2f}% match rate)."
             )
 
             if n_common == 0:
-                logger.warning(f"    Tetrode {tetrode_num:2d}: No synchronized 4-wire events found. Skipping.")
+                logger.warning(f"    Tetrode {tetrode_num:2d}: No synchronized events found. Skipping.")
                 continue
 
             t_timestamps = common_ts
             N_spk = n_common
             idx_w_list = []
             for w in range(4):
+                if wire_spike_indices[w] is None:
+                    idx_w_list.append(None)
+                    continue
                 idx_w = np.searchsorted(raw_timestamps[w], common_ts)
                 valid = (idx_w < len(raw_timestamps[w])) & (raw_timestamps[w][idx_w] == common_ts)
                 if not np.all(valid):
@@ -1105,13 +1146,20 @@ def _execute_sorting_pipeline(
             dtype=np.float32,
             shape=(N_spk, num_points_wave, 4),
         )
-        wire_gains_uv = [get_channel_gain_to_uv(reader, idx, plx_version) for idx in wire_spike_indices]
+        wire_gains_uv = [
+            get_channel_gain_to_uv(reader, idx, plx_version) if idx is not None else 1.0
+            for idx in wire_spike_indices
+        ]
         pre_pts = min(num_points_pre_thr, 16)
 
         # Read each wire waveform directly into disk memmap in chunks with optional pre-trigger baseline zeroing
         ensure_reader_memmap(reader)
         for w in range(4):
-            wire_raw = reader.get_spike_raw_waveforms(0, 0, wire_spike_indices[w]).squeeze(axis=1)
+            w_idx = wire_spike_indices[w]
+            if w_idx is None:
+                t_waveforms_4ch[:, :, w] = 0.0
+                continue
+            wire_raw = reader.get_spike_raw_waveforms(0, 0, w_idx).squeeze(axis=1)
             if wire_raw.shape[1] != num_points_wave:
                 raise ValueError(
                     f"Tetrode {tetrode_num}, Wire {w}: Waveform length ({wire_raw.shape[1]}) "
@@ -1617,8 +1665,8 @@ def _execute_sorting_pipeline(
     # --- Step 5: Export to Phy Format with Multi-Channel Waveforms ---
     logger.info("  Step 5: Exporting multi-channel tetrode waveforms to Phy staging directory...")
 
-    # Templates shape: (n_units, num_points_wave, n_channels) in uV (Dynamically scaled)
-    templates = np.zeros((n_unique_units, num_points_wave, n_channels), dtype=np.float32)
+    # Templates shape: (n_units, num_points_wave, n_channels_eff) in uV (Dynamically scaled)
+    templates = np.zeros((n_unique_units, num_points_wave, n_channels_eff), dtype=np.float32)
 
     cluster_id_to_idx = {cid: idx for idx, cid in enumerate(unique_units)}
     max_cid = int(np.max(unique_units)) if len(unique_units) > 0 else 0
@@ -1634,12 +1682,12 @@ def _execute_sorting_pipeline(
         if cid in cluster_templates_multi:
             group_chans, mean_template_4ch = cluster_templates_multi[cid]
             for wire_i, ch in enumerate(group_chans):
-                if ch < n_channels:
+                if ch < n_channels_eff:
                     templates[idx, :, ch] = mean_template_4ch[:, wire_i]
 
-    channel_positions = generate_tetrode_positions(n_channels=n_channels, pitch=probe_pitch)
-    channel_map = np.arange(n_channels, dtype=np.int32)
-    channel_shanks = np.array([ch // 4 for ch in range(n_channels)], dtype=np.int32)
+    channel_positions = layout["probe"].contact_positions.astype(np.float32)
+    channel_map = np.arange(n_channels_eff, dtype=np.int32)
+    channel_shanks = layout["channel_shanks"].astype(np.int32)
 
     # Compute template similarity matrix for Phy
     flat_templates = templates.reshape(n_unique_units, -1)
@@ -1649,12 +1697,12 @@ def _execute_sorting_pipeline(
     similar_templates = np.clip(similar_templates, 0.0, 1.0)
     np.fill_diagonal(similar_templates, 1.0)
 
-    whitening = np.eye(n_channels, dtype=np.float32)
+    whitening = np.eye(n_channels_eff, dtype=np.float32)
     np.save(staging_dir / "spike_times.npy", spike_times)
     np.save(staging_dir / "spike_clusters.npy", phy_spike_clusters)
     np.save(staging_dir / "spike_templates.npy", phy_spike_templates)
     np.save(staging_dir / "templates.npy", templates)
-    np.save(staging_dir / "templates_ind.npy", np.tile(np.arange(n_channels), (n_unique_units, 1)).astype(np.int32))
+    np.save(staging_dir / "templates_ind.npy", np.tile(np.arange(n_channels_eff), (n_unique_units, 1)).astype(np.int32))
     # Phy standard: amplitudes.npy is relative scaling factor; spike_amplitude_uv.npy is absolute uV
     np.save(staging_dir / "amplitudes.npy", spike_amplitudes_scaling)
     np.save(staging_dir / "spike_amplitude_uv.npy", spike_amplitudes_uv)
@@ -1756,6 +1804,11 @@ def _execute_sorting_pipeline(
         np.save(staging_dir / "_phy_spikes_subset.spikes.npy", np.arange(N_total, dtype=np.int64))
 
         # Stream _phy_spikes_subset.channels.npy
+        chan_to_group_4 = np.zeros((n_channels_eff, 4), dtype=np.int32)
+        for sl in tetrode_slots:
+            row_4 = np.asarray(sl["phy_chans_4"], dtype=np.int32)
+            for ch in sl["phy_chans_4"]:
+                chan_to_group_4[int(ch)] = row_4
         sub_ch_mmap = np.lib.format.open_memmap(
             staging_dir / "_phy_spikes_subset.channels.npy",
             mode="w+",
@@ -1764,9 +1817,7 @@ def _execute_sorting_pipeline(
         )
         for c_start in range(0, N_total, 100000):
             c_end = min(c_start + 100000, N_total)
-            t_indices = spike_channels[c_start:c_end] // 4
-            ch_rows = np.column_stack([4 * t_indices + w for w in range(4)]).astype(np.int32)
-            sub_ch_mmap[c_start:c_end] = ch_rows
+            sub_ch_mmap[c_start:c_end] = chan_to_group_4[spike_channels[c_start:c_end]]
         sub_ch_mmap.flush()
         if hasattr(sub_ch_mmap, "_mmap") and sub_ch_mmap._mmap is not None:
             try:
@@ -1843,7 +1894,7 @@ def _execute_sorting_pipeline(
                     for c_start in range(0, k_len, 50000):
                         c_end = min(c_start + 50000, k_len)
                         sub_wf_mmap[dest_sub_idx[c_start:c_end]] = subwf_k[c_start:c_end]
-                        sub_ch_mmap[dest_sub_idx[c_start:c_end]] = [4 * t_idx + w for w in range(4)]
+                        sub_ch_mmap[dest_sub_idx[c_start:c_end]] = tetrode_slots[t_idx]["phy_chans_4"]
                     offset += k_len
                 del subwf_k
                 subsel_path.unlink()
@@ -2246,6 +2297,25 @@ def main() -> None:
         default=42,
         help="Random seed for reproducible waveform subsampling.",
     )
+    parser.add_argument(
+        "--probe-file",
+        type=str,
+        default=None,
+        help="Optional official ProbeInterface .json or .prb file defining custom tetrode channel groups.",
+    )
+    parser.add_argument(
+        "--channel-groups",
+        type=str,
+        default=None,
+        help="Optional custom tetrode channel groups e.g. '1,2,4,5;0,3,6,7'.",
+    )
+    parser.add_argument(
+        "--channel-index-base",
+        type=int,
+        default=0,
+        choices=[0, 1],
+        help="Channel index base for --channel-groups (0 for 0-based, 1 for Plexon 1-based).",
+    )
 
     args = parser.parse_args()
     try:
@@ -2267,6 +2337,9 @@ def main() -> None:
             recording_duration_sec=args.recording_duration_sec,
             max_threads=args.max_threads,
             random_seed=args.random_seed,
+            probe_file=args.probe_file,
+            channel_groups=args.channel_groups,
+            channel_index_base=args.channel_index_base,
         )
     except Exception as e:
         logger.error(f"Fatal unhandled pipeline error: {e}", exc_info=True)
