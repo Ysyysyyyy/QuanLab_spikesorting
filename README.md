@@ -24,6 +24,7 @@
   - `amplitude_scalings`, `l1` template similarity, and `remove_redundant_units` post-processing.
 - **Zero-Regression Legacy Preservation**: All 5 snippet/MClust engines (`src/neuroflow_ephys/engines/`) and the Phy plugin (`plugins/invivo_tetrode_plugins.py`) remain bit-for-bit untouched via Strangler-Fig adapters and thin CLI wrappers in `scripts/`.
 - **Full-Parameter Concurrent Desktop GUI Workbench** (`scripts/launch_gui.py`, `scripts/launch_gui.bat`, `nf-ephys gui`): Standalone PyQt5 workbench exposing 100% of parameters across all 12 tools, drag-and-drop multi-file concurrent queue, and interactive Matplotlib QC + Probe/PLX visualizers (also synced to `v1.x` and `invivo_ephys_preprocessing.zip`).
+- **Official ProbeInterface Custom Tetrode Channel Grouping** (`--channel-groups`, `--channel-index-base`, `--probe-file`): Supports both default contiguous (`0,1,2,3 | 4,5,6,7 ...`) and arbitrary non-contiguous wiring (e.g. `1,2,4,5`) across continuous sorting, all 4 `.plx` snippet engines, and the GUI visual group editor (`TetrodeGroupEditorWidget`), saving/loading standard ProbeInterface `.json`/`.prb` files and fixing multi-probe `set_probegroup` channel-order mapping.
 - **Agent-Agnostic Documentation**: Added `AGENTS.md`, `CLAUDE.md`, and Architecture Decision Records (`docs/adr/0001..0004.md`). Manual `.zip` distribution is retired in favor of `pip install -e .` and GitHub Releases (`v1.0.0` and `v1.1.0` tags preserved).
 
 ---

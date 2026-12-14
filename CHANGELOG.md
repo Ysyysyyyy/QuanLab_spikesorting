@@ -6,6 +6,11 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 ## [Unreleased]
 
 ### Added
+- **Official ProbeInterface Custom Tetrode Channel Grouping (`scripts/tetrode_grouping.py` & `probes/tetrode_grouping.py`)**:
+  - Added `--channel-groups` (0-based or 1-based via `--channel-index-base`), `--probe-file` (`.json`/`.prb`), and 2–4 wire variable group size support across continuous tetrode sorting (`ProbeConfig`, `builders.py`, `sort_continuous_tetrode.py`), all 4 `.plx` snippet engines (`ms5_aligned`, `waveclus3`, `ms5_scheme1`, `sort_tetrode_snippets`), and the PyQt5 GUI (`TetrodeGroupEditorWidget`).
+  - Fixed `attach_probe` / `builders.py` so multi-probe `ProbeGroup` files preserve all probes and `set_probegroup` maps `group`/`shank_id` in device-channel order rather than unmapped contact order.
+- **Standalone PyQt5 Desktop Workbench GUI (`scripts/launch_gui.py`, `scripts/launch_gui.bat`, `scripts/invivo_gui/`, `nf-ephys gui`)**:
+  - Exposes 100% of CLI parameters across all 12 tools, drag-and-drop batch multi-file concurrent execution, live streaming logs, Matplotlib QC/unit inspector, 2D probe preview, and `.plx` diagnostics.
 - **Pluggable Phy 2.1 Custom Export Plugin (`InVivoCustomExportPlugin`) & Headless CLI (`nf-ephys export` / `scripts/export_phy_results.py`)**:
   - Added standalone `plugins/invivo_exporters/` package with 11 built-in official exporters (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`) plus dynamic `custom/*.py` discovery.
   - Added 3-tab PyQt5 export dialog (`Ctrl+Shift+E`), optional `save_clustering` (`Ctrl+S`) auto-export hook, Tetrode 4-ch Clusterless Mark extraction, and optional external DLC / Trial Events / TTL attachments.

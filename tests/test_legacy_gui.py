@@ -98,8 +98,17 @@ def test_spec_loader_discovers_all_scripts_and_all_params() -> None:
     assert {"--data-path", "--sorter", "--ms5-scheme", "--denoising", "--no-apply-auto-groups"}.issubset(si_names)
 
     aligned_names = {p.name for p in ids["sort_tetrode_snippets_ms5_aligned"].params}
-    assert {"--data-path", "--align-oversample", "--scheme3-memory-blocks", "--apply-car", "--normalize-wires"}.issubset(aligned_names)
-    assert len(aligned_names) >= 34
+    assert {"--data-path", "--align-oversample", "--scheme3-memory-blocks", "--apply-car", "--normalize-wires", "--channel-groups", "--channel-index-base", "--probe-file"}.issubset(aligned_names)
+    assert len(aligned_names) >= 37
+
+    for tet_sid in (
+        "sort_continuous_tetrode",
+        "sort_tetrode_snippets_waveclus3",
+        "sort_tetrode_snippets_ms5_scheme1",
+        "sort_tetrode_snippets",
+    ):
+        tnames = {p.name for p in ids[tet_sid].params}
+        assert {"--probe-file", "--channel-groups", "--channel-index-base"}.issubset(tnames), f"{tet_sid} missing custom grouping flags"
 
     wc_names = {p.name for p in ids["sort_tetrode_snippets_waveclus3"].params}
     assert {"--mintemp", "--maxtemp", "--tempstep", "--sw-cycles", "--template-type", "--matlab-workers"}.issubset(wc_names)
@@ -231,6 +240,32 @@ def test_gui_main_window_forms_and_visualizers_offscreen(tmp_path: Path) -> None
         assert r2 is not None and r2.status == JOB_DONE
         assert any("nwb" in ln for ln in r1.log_lines)
         assert any("pynapple" in ln for ln in r2.log_lines)
+
+        # 4. TetrodeGroupEditorWidget offscreen test (custom grouping, conflict check, JSON save/load, form apply)
+        ed = win.group_editor
+        ed.sp_nch.setValue(8)
+        ed.rb_custom.setChecked(True)
+        ed.text_edit.setText("1,2,4,5; 0,3,6,7")
+        assert ed.get_groups_0based() == [[1, 2, 4, 5], [0, 3, 6, 7]]
+        assert ed.grp_table.rowCount() == 2
+
+        # Duplicate channel should show error banner
+        ed.text_edit.setText("1,2,4,5; 1,3,6,7")
+        assert "冲突" in ed.lbl_status.text()
+
+        # Restore valid and roundtrip official ProbeInterface JSON
+        ed.text_edit.setText("1,2,4,5; 0,3,6,7")
+        probe_json = tmp_path / "mouse_custom.json"
+        from tetrode_grouping import build_tetrode_probegroup, save_tetrode_probegroup
+
+        save_tetrode_probegroup(build_tetrode_probegroup(ed.get_groups_0based()), probe_json)
+        ed.load_probe_file(probe_json)
+        assert ed.get_groups_0based() == [[1, 2, 4, 5], [0, 3, 6, 7]]
+
+        # Apply to continuous tetrode form
+        win.select_script("sort_continuous_tetrode")
+        win._apply_channel_groups_to_form(ed.get_formatted_spec(), ed.index_base)
+        assert win._forms["sort_continuous_tetrode"].get_values()["--channel-groups"] == "1,2,4,5; 0,3,6,7"
     finally:
         win.job_manager.shutdown_all()
         win.close()

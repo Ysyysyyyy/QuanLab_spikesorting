@@ -55,6 +55,8 @@ class ProbeConfig(_StrictModel):
     probe_pitch: float = 20.0
     inter_tetrode_spacing: float = 300.0
     probe_file: str | None = None
+    channel_groups: str | list[list[int]] | None = None
+    channel_index_base: Literal[0, 1] = 0
 
 
 class PreprocessConfig(_StrictModel):

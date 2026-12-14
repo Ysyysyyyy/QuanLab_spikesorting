@@ -44,6 +44,8 @@ def main() -> None:
     p.add_argument("--probe-pitch", default=25.0, type=float)
     p.add_argument("--inter-tetrode-spacing", default=300.0, type=float)
     p.add_argument("--probe-file", default=None, type=str)
+    p.add_argument("--channel-groups", default=None, type=str, help="Custom tetrode groups e.g. '1,2,4,5;0,3,6,7'")
+    p.add_argument("--channel-index-base", default=0, type=int, choices=[0, 1], help="Index base for --channel-groups (0 or 1)")
     p.add_argument("--filter-type", default="bandpass", choices=["bandpass", "highpass", "none"])
     p.add_argument("--freq-min", default=300.0, type=float)
     p.add_argument("--freq-max", default=6000.0, type=float)
@@ -87,6 +89,8 @@ def main() -> None:
             probe_pitch=a.probe_pitch,
             inter_tetrode_spacing=a.inter_tetrode_spacing,
             probe_file=a.probe_file,
+            channel_groups=a.channel_groups,
+            channel_index_base=a.channel_index_base,
         ),
         preprocess=PreprocessConfig(
             apply_phase_shift=a.apply_phase_shift,

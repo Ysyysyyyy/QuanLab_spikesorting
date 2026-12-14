@@ -2,59 +2,40 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import spikeinterface.full as si
-from probeinterface import Probe, generate_linear_probe, read_prb, read_probeinterface
+from probeinterface import Probe, ProbeGroup, generate_linear_probe
 
 from ..config.models import ProbeConfig
+from .tetrode_grouping import load_probegroup_from_file, resolve_tetrode_groups
 
 
-def _load_custom_probe(probe_file: str, kind: str, n_channels: int) -> Probe:
-    p_obj = Path(probe_file)
-    if not p_obj.exists():
-        raise FileNotFoundError(f"Custom probe file not found: {probe_file}")
-    p_str = str(p_obj)
-    pg = read_prb(p_str) if p_str.lower().endswith(".prb") else read_probeinterface(p_str)
-    probe = pg.probes[0]
-    if kind == "tetrode" and probe.shank_ids is None and n_channels % 4 == 0:
-        probe.set_shank_ids(np.arange(probe.get_contact_count(), dtype=np.int32) // 4)
-    return probe
+def _load_custom_probe(probe_file: str, kind: str, n_channels: int) -> Probe | ProbeGroup:
+    pg = load_probegroup_from_file(probe_file)
+    if len(pg.probes) == 1:
+        probe = pg.probes[0]
+        if kind == "tetrode" and probe.shank_ids is None and n_channels % 4 == 0:
+            probe.set_shank_ids(np.arange(probe.get_contact_count(), dtype=np.int32) // 4)
+        return probe
+    return pg
 
 
-def build_probe(cfg: ProbeConfig, num_channels: int) -> Probe:
-    """Build or load a ProbeInterface Probe matching `ProbeConfig`."""
+def build_probe(cfg: ProbeConfig, num_channels: int) -> Probe | ProbeGroup:
+    """Build or load a ProbeInterface Probe / ProbeGroup matching `ProbeConfig`."""
     if cfg.probe_file:
         return _load_custom_probe(cfg.probe_file, cfg.kind, num_channels)
 
     if cfg.kind == "tetrode":
-        if num_channels % 4 != 0:
-            raise ValueError(f"Tetrode channel count must be divisible by 4, got {num_channels}.")
-        n_tetrodes = num_channels // 4
-        positions = []
-        shank_ids = []
-        pitch = float(cfg.probe_pitch)
-        spacing = float(cfg.inter_tetrode_spacing)
-        for t in range(n_tetrodes):
-            y_base = t * spacing
-            positions.extend([
-                [0.0, y_base],
-                [pitch, y_base],
-                [0.0, y_base + pitch],
-                [pitch, y_base + pitch],
-            ])
-            shank_ids.extend([t, t, t, t])
-        probe = Probe(ndim=2)
-        probe.set_contacts(
-            positions=np.array(positions, dtype=np.float32),
-            shapes="circle",
-            shape_params={"radius": 5.0},
-            shank_ids=np.array(shank_ids, dtype=np.int32),
+        _, pg = resolve_tetrode_groups(
+            n_channels=num_channels,
+            channel_groups=cfg.channel_groups,
+            channel_index_base=cfg.channel_index_base,
+            min_group_size=2,
+            max_group_size=None,
+            pitch=float(cfg.probe_pitch),
+            inter_tetrode_spacing=float(cfg.inter_tetrode_spacing),
         )
-        probe.create_auto_shape(probe_type="rect")
-        probe.set_device_channel_indices(np.arange(num_channels))
-        return probe
+        return pg
 
     if cfg.probe_type == "linear":
         probe = generate_linear_probe(num_elec=num_channels, ypitch=float(cfg.probe_pitch))
@@ -75,12 +56,17 @@ def build_probe(cfg: ProbeConfig, num_channels: int) -> Probe:
     return probe
 
 
-def attach_probe(rec: si.BaseRecording, probe: Probe) -> si.BaseRecording:
-    """Attach ProbeInterface geometry and synchronize `group` / `shank_id` channel properties."""
-    res = rec.set_probe(probe)
+def attach_probe(rec: si.BaseRecording, probe_or_pg: Probe | ProbeGroup) -> si.BaseRecording:
+    """Attach ProbeInterface geometry and synchronize `group` / `shank_id` in mapped channel order."""
+    if isinstance(probe_or_pg, ProbeGroup):
+        group_mode = "by_probe" if len(probe_or_pg.probes) > 1 else "by_shank"
+        res = rec.set_probegroup(probe_or_pg, group_mode=group_mode)
+    else:
+        group_mode = "by_shank" if probe_or_pg.shank_ids is not None else "by_probe"
+        res = rec.set_probe(probe_or_pg, group_mode=group_mode)
     if res is not None:
         rec = res
-    if probe.shank_ids is not None:
-        rec.set_property("group", probe.shank_ids)
-        rec.set_property("shank_id", probe.shank_ids)
+    # Never overwrite `group` with unmapped contact-order shank_ids; mirror mapped `group` -> `shank_id`.
+    if "group" in rec.get_property_keys():
+        rec.set_property("shank_id", rec.get_property("group"))
     return rec

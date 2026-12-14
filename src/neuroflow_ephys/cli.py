@@ -63,6 +63,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cont.add_argument("--probe-pitch", type=float, default=25.0)
     p_cont.add_argument("--inter-tetrode-spacing", type=float, default=300.0)
     p_cont.add_argument("--probe-file", type=str, default=None)
+    p_cont.add_argument("--channel-groups", type=str, default=None)
+    p_cont.add_argument("--channel-index-base", type=int, default=0, choices=[0, 1])
     p_cont.add_argument("--n-channels", type=int, default=None)
     p_cont.add_argument("--sampling-frequency", type=float, default=None)
     p_cont.add_argument("--gain-to-uv", type=float, default=None)
@@ -174,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
                 probe_pitch=args.probe_pitch,
                 inter_tetrode_spacing=args.inter_tetrode_spacing,
                 probe_file=args.probe_file,
+                channel_groups=args.channel_groups,
+                channel_index_base=args.channel_index_base,
             ),
             preprocess=PreprocessConfig(
                 filter_type=args.filter_type,
