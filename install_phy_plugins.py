@@ -43,6 +43,14 @@ def check_dependencies() -> bool:
     all_ok = True
     missing = []
     for mod_name, pkg_name in REQUIRED_PACKAGES:
+        if mod_name == "hdbscan":
+            try:
+                from sklearn.cluster import HDBSCAN as _SkHdbscan  # noqa: F401
+
+                print("  [OK] Found dependency: HDBSCAN (scikit-learn built-in)")
+                continue
+            except ImportError:
+                pass
         try:
             importlib.import_module(mod_name)
             print(f"  [OK] Found dependency: {pkg_name}")
@@ -60,7 +68,7 @@ def check_dependencies() -> bool:
 
 
 def deploy_plugin_file() -> Path:
-    """Deploy invivo_tetrode_plugins.py to ~/.phy/plugins/."""
+    """Deploy invivo_tetrode_plugins.py, invivo_export_plugins.py, and invivo_exporters/ to ~/.phy/."""
     print("=" * 70)
     print("  [2/5] Deploying Plugin Source to User Configuration Directory")
     print("=" * 70)
@@ -70,7 +78,9 @@ def deploy_plugin_file() -> Path:
 
     dest_file = plugins_dir / "invivo_tetrode_plugins.py"
     script_dir = Path(__file__).resolve().parent
+    repo_dir = script_dir.parent
     candidates = [
+        repo_dir / "plugins" / "invivo_tetrode_plugins.py",
         script_dir / "invivo_tetrode_plugins.py",
         script_dir / "in_vivo_ephys_suite" / "invivo_tetrode_plugins.py",
         dest_file,
@@ -87,18 +97,55 @@ def deploy_plugin_file() -> Path:
             f"Could not locate 'invivo_tetrode_plugins.py' in {script_dir} or {dest_file}"
         )
 
+    # Deploy standalone custom export plugin + sibling invivo_exporters package
     export_dest = plugins_dir / "invivo_export_plugins.py"
     export_src = next(
-        (c for c in (script_dir / "invivo_export_plugins.py", export_dest) if c.exists() and c != export_dest),
+        (
+            c
+            for c in (
+                repo_dir / "plugins" / "invivo_export_plugins.py",
+                script_dir / "invivo_export_plugins.py",
+                export_dest,
+            )
+            if c.exists() and c != export_dest
+        ),
         None,
     )
     if export_src:
         shutil.copy2(export_src, export_dest)
         print(f"  [SUCCESS] Copied custom export plugin:\n    {export_src} -> {export_dest}")
 
-    exporters_src = script_dir / "invivo_exporters"
+    # Deploy modular curation, denoising, official QC & UX guard plugins
+    curation_dest = plugins_dir / "invivo_curation_plugins.py"
+    curation_src = next(
+        (
+            c
+            for c in (
+                repo_dir / "plugins" / "invivo_curation_plugins.py",
+                script_dir / "invivo_curation_plugins.py",
+                curation_dest,
+            )
+            if c.exists() and c != curation_dest
+        ),
+        None,
+    )
+    if curation_src:
+        shutil.copy2(curation_src, curation_dest)
+        print(f"  [SUCCESS] Copied curation & QC plugin:\n    {curation_src} -> {curation_dest}")
+
+    exporters_src = next(
+        (
+            c
+            for c in (
+                repo_dir / "plugins" / "invivo_exporters",
+                script_dir / "invivo_exporters",
+            )
+            if c.is_dir()
+        ),
+        None,
+    )
     exporters_dest = phy_dir / "invivo_exporters"
-    if exporters_src.is_dir():
+    if exporters_src:
         exporters_dest.mkdir(parents=True, exist_ok=True)
         for item in exporters_src.iterdir():
             if item.name == "__pycache__":
@@ -118,6 +165,7 @@ def deploy_plugin_file() -> Path:
             elif item.is_file():
                 shutil.copy2(item, dst_item)
         print(f"  [SUCCESS] Deployed pluggable exporters -> {exporters_dest}")
+
     return dest_file
 
 
@@ -139,7 +187,9 @@ def deploy_klustakwik_binary() -> Path | None:
 
     dest_exe = phy_dir / "klustakwik.exe"
     script_dir = Path(__file__).resolve().parent
+    repo_dir = script_dir.parent
     candidates = [
+        repo_dir / "third_party" / "bin" / "klustakwik.exe",
         script_dir / "bin" / "klustakwik.exe",
         script_dir / "klustakwik.exe",
         script_dir / "in_vivo_ephys_suite" / "bin" / "klustakwik.exe",
@@ -196,7 +246,9 @@ def deploy_waveclus_spc_binary() -> Path | None:
     exe_name = _expected_spc_binary_name()
     dest_exe = phy_bin_dir / exe_name
     script_dir = Path(__file__).resolve().parent
+    repo_dir = script_dir.parent
     candidates = [
+        repo_dir / "third_party" / "wave_clus" / "SPC" / exe_name,
         script_dir / "wave_clus" / "SPC" / exe_name,
         script_dir / "in_vivo_ephys_suite" / "wave_clus" / "SPC" / exe_name,
         script_dir / "bin" / exe_name,
@@ -275,6 +327,8 @@ def patch_phy_config() -> Path:
     config_file = phy_dir / "phy_config.py"
 
     target_plugins = ["TetrodeReclusterPlugin", "InVivoTetrodeMetricsPlugin"]
+    if (plugins_dir / "invivo_curation_plugins.py").is_file():
+        target_plugins.extend(["InVivoCurationPlugin", "InVivoPhyUXGuardPlugin"])
     if (plugins_dir / "invivo_export_plugins.py").is_file():
         target_plugins.append("InVivoCustomExportPlugin")
 
@@ -333,6 +387,18 @@ def print_summary():
     print("    - [X]       : Robust Ledoit-Wolf / MCD Mahalanobis Outlier Stripping")
     print("    - [B]       : Bayesian BIC-GMM Model Selection Split (1..K BIC search)")
     print("    - [Y]       : Official MountainSort 5 ISO-SPLIT 6 Dip-Test Split")
+    print("\n  [MANUAL CURATION, DENOISING & OFFICIAL QC (InVivoCurationPlugin)]:")
+    print("    - [Alt + A] : Full-Spike Amplitude Cutoff / MAD-IQR Stripper (bypasses 10k subsampling)")
+    print("    - [Alt + R] : Waveform Template Match (Pearson r) & L2 Residual Stripper")
+    print("    - [Alt + I] : Isolation Forest Non-Parametric Halo Outlier Stripper")
+    print("    - [Alt + L] : Local Outlier Factor (LOF) Density Stripper")
+    print("    - [Alt + D] : Duplicate (<0.3ms) & Cross-Channel Sync Artifact Peeler")
+    print("    - [Alt + O] : Direct HDBSCAN / OPTICS Density Split (sklearn built-in)")
+    print("    - [Alt + S] : Time-Drift & Epoch Window Splitter")
+    print("    - [Alt + P] : Pairwise Merge Readiness Inspector (CCG + Similarity + Drift)")
+    print("    - [Alt + J] : Official QC Suite (Bombcell / IBL / Allen OpenScope / CellExplorer)")
+    print("\n  [UX GUARDS & EXPORT]:")
+    print("    - [Ctrl+Shift+C] : ClusterView Column Manager (Minimal / Standard / All presets)")
     print("    - [Ctrl+Z]       : 100% Atomic Undo for all split and merge actions!")
     print("    - [Ctrl+Shift+E] : Open Custom Multi-Format Export Dialog (NWB/Pynapple/ALF/MAT/HDF5/Parquet/NetCDF/Clusterless)")
     print("\n  [DYNAMIC IN-VIVO METRIC COLUMNS (Auto-calculated in ClusterView)]:")

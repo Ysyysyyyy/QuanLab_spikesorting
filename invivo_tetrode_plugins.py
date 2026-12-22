@@ -53,8 +53,9 @@ Dynamic ClusterView Metrics:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -1442,6 +1443,68 @@ def _recluster_kmeans(
 # =============================================================================
 # Engine 4: Crash-Safe UMAP + HDBSCAN Non-Linear Manifold Density Clustering
 # =============================================================================
+@contextmanager
+def _sklearn_force_all_finite_compat():
+    """Bridge `force_all_finite` -> `ensure_all_finite` for umap/hdbscan on scikit-learn >= 1.8."""
+    try:
+        import sklearn.utils as sk_utils
+        import sklearn.utils.validation as sk_val
+    except Exception:
+        yield
+        return
+
+    orig_check_array = getattr(sk_val, "check_array", None)
+    if orig_check_array is None:
+        yield
+        return
+
+    try:
+        sig = inspect.signature(orig_check_array)
+    except (TypeError, ValueError):
+        yield
+        return
+
+    params = sig.parameters
+    if "force_all_finite" in params or "ensure_all_finite" not in params:
+        yield
+        return
+
+    def _compat_check_array(*args, **kwargs):
+        if "force_all_finite" in kwargs:
+            val = kwargs.pop("force_all_finite")
+            kwargs.setdefault("ensure_all_finite", val)
+        return orig_check_array(*args, **kwargs)
+
+    patched: list[tuple[Any, str, Any]] = []
+
+    def _patch(obj: Any, attr: str = "check_array") -> None:
+        if obj is not None and getattr(obj, attr, None) is orig_check_array:
+            patched.append((obj, attr, orig_check_array))
+            setattr(obj, attr, _compat_check_array)
+
+    _patch(sk_val)
+    _patch(sk_utils)
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        if (
+            mod_name == "umap"
+            or mod_name.startswith("umap.")
+            or mod_name == "hdbscan"
+            or mod_name.startswith("hdbscan.")
+        ):
+            _patch(mod)
+
+    try:
+        yield
+    finally:
+        for obj, attr, orig in reversed(patched):
+            try:
+                setattr(obj, attr, orig)
+            except Exception:
+                pass
+
+
 def _recluster_umap_hdbscan(
     features: np.ndarray,
     n_neighbors: int = 15,
@@ -1457,8 +1520,13 @@ def _recluster_umap_hdbscan(
     random_state: int = 42,
 ) -> np.ndarray:
     """Unwrap curved burst manifolds via deterministic single-thread UMAP + HDBSCAN."""
-    import hdbscan
     import umap
+
+    try:
+        from sklearn.cluster import HDBSCAN as SklearnHDBSCAN
+    except ImportError:
+        SklearnHDBSCAN = None
+        import hdbscan  # type: ignore[import-not-found]
 
     n_total = int(features.shape[0])
     if n_total < 25:
@@ -1485,26 +1553,40 @@ def _recluster_umap_hdbscan(
     n_comp = max(2, min(int(n_components), max(2, X_fit.shape[1])))
     init_mode = "pca" if X_fit.shape[1] >= n_comp else "random"
 
-    reducer = umap.UMAP(
-        n_neighbors=nn,
-        min_dist=float(min_dist),
-        n_components=n_comp,
-        metric=str(umap_metric),
-        init=init_mode,
-        random_state=int(random_state),
-        n_jobs=1,  # Prevents Windows PyQt + Numba/OpenMP GUI-thread segfaults
-    )
-    embedding = reducer.fit_transform(X_fit)
+    with _sklearn_force_all_finite_compat():
+        reducer = umap.UMAP(
+            n_neighbors=nn,
+            min_dist=float(min_dist),
+            n_components=n_comp,
+            metric=str(umap_metric),
+            init=init_mode,
+            random_state=int(random_state),
+            n_jobs=1,  # Prevents Windows PyQt + Numba/OpenMP GUI-thread segfaults
+        )
+        embedding = reducer.fit_transform(X_fit)
 
-    clusterer = hdbscan.HDBSCAN(
-        min_cluster_size=mcs,
-        min_samples=ms,
-        cluster_selection_epsilon=float(cluster_selection_epsilon),
-        cluster_selection_method=str(cluster_selection_method),
-        allow_single_cluster=False,
-        core_dist_n_jobs=1,
-    )
-    raw_sub_labels = clusterer.fit_predict(embedding)
+        if SklearnHDBSCAN is not None:
+            hdb_kwargs: dict[str, Any] = {
+                "min_cluster_size": mcs,
+                "min_samples": ms,
+                "cluster_selection_epsilon": float(cluster_selection_epsilon),
+                "cluster_selection_method": str(cluster_selection_method),
+                "allow_single_cluster": False,
+                "n_jobs": 1,
+            }
+            if "copy" in inspect.signature(SklearnHDBSCAN.__init__).parameters:
+                hdb_kwargs["copy"] = True
+            clusterer = SklearnHDBSCAN(**hdb_kwargs)
+        else:
+            clusterer = hdbscan.HDBSCAN(
+                min_cluster_size=mcs,
+                min_samples=ms,
+                cluster_selection_epsilon=float(cluster_selection_epsilon),
+                cluster_selection_method=str(cluster_selection_method),
+                allow_single_cluster=False,
+                core_dist_n_jobs=1,
+            )
+        raw_sub_labels = clusterer.fit_predict(embedding)
 
     unique_non_noise = [int(l) for l in np.unique(raw_sub_labels) if l != -1]
     if len(unique_non_noise) < 2 and not (-1 in raw_sub_labels and len(unique_non_noise) == 1):

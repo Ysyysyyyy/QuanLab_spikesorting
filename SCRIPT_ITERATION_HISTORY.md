@@ -2199,3 +2199,41 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
   - Test C（`sort_silicon_probe.py` + TDC2 `--remove-channels 0 --skip-bad-channel-detection --start-sec 0 --end-sec 12 --gain-to-uv 0.195`）：通过（`6` units，`15` 通道，`phylib` 验真通过）。
 - 同步更新 `README.md`、`README_CN.md`、`CHANGELOG.md`（`v1.1.0`），重建 `invivo_ephys_preprocessing.zip`（`testzip() == None`）并推送至 GitHub `origin/main`。
 
+---
+
+## 第三十五阶段：`neuroflow_ephys` 四层架构模块化重构、`SQLModel`/DataJoint 目录库与 `nf-ephys` CLI 落地 (`v2.0.0`, 2026-12-06)
+
+### 1. 四层解耦架构与目录规范化
+1. **标准包结构重构**：通过 `git mv` 将仓库重整为 `src/neuroflow_ephys/`（`core/`, `config/`, `io/`, `probes/`, `preprocess/`, `sort/`, `postprocess/`, `export/`, `pipeline/`, `catalog/`, `engines/`）、`scripts/`、`plugins/`、`recipes/`、`docker/`、`env/`、`tests/`、`docs/`、`third_party/`，退役手工 `invivo_ephys_preprocessing.zip`，改用 `pip install -e .` 与 GitHub Releases（完整保留 `v1.0.0` 与 `v1.1.0` 标签）。
+2. **NAS 跨机四根目录存储协议**：在 `core/paths.py` 与 `.env.example` 中定义 `EPHYS_DATA_ROOT`、`EPHYS_OUTPUT_ROOT`、`EPHYS_SCRATCH_ROOT`、`EPHYS_CATALOG_DB`，将相对路径持久化至 `run_manifest.json` 与数据库。
+3. **10 表 SQLModel 目录库与 DataJoint 扩展**：新增 `catalog/models.py`（`Lab`、`Subject`、`Session`、`ProbeInsertion`、`Recording`、`ParamSet`、`PreprocessingRun`、`SortingRun`、`Curation`、`UnitMetric`）与 `catalog/store.py`（支持 `nf-ephys catalog sync-phy` 与无损 `nf-ephys catalog rebuild`），以及可选 `catalog/dj_pipeline.py` + `docker/docker-compose.yml`（MySQL 8.0 + `element-lab`/`animal`/`session` + `ProbeInsertion`/`Recording`/`ParamSet`/`SortingRun`）。
+
+### 2. 连续分选升级与遗产零回归保护
+- 连续管线新增 `highpass`/`bandpass`、`destripe`、`detect_and_remove_artifacts`（`saturation`/`envelope` + `artifact_method_kwargs`）、`max_bad_channel_fraction` 熔断器、官方 `spykingcircus2` 与 `lupin` 分选器、`amplitude_scalings`、`l1` 模板相似度及 `remove_redundant_units`。
+- 5 套切片/MClust 引擎（`src/neuroflow_ephys/engines/*.py`）与 Phy 插件（`plugins/invivo_tetrode_plugins.py`）通过绞杀者模式（Strangler-Fig）保持 SHA-256 逐字节不变。
+- 新增 `AGENTS.md`、`CLAUDE.md`、`docs/adr/0001..0004.md` 与 `tests/`（覆盖配置路径、SQLModel 目录库及 `mountainsort5` / `spykingcircus2` / `lupin` / `destripe` / `artifact` / 熔断器端到端 `pytest` 测试）。
+- **SHA-1 仓库迁移与容器/NAS 部署文档补全**：完成本地与 GitHub 仓库无损 SHA-256 → SHA-1 转换，恢复 `.github/workflows/ci.yml` 的 `actions/checkout@v4` 并实现 `spikeinterface` 懒加载；新增 `docker/Dockerfile` 与 `docker-compose.yml` 可选 `runner` profile，修正 `README.md`/`README_CN.md` 全部 `scripts/` 路径并补全 Conda 单/双环境、`uv`/`conda-pack`、Docker/Apptainer 与 NAS 四根目录离线迁移指南及真实数据验收清单。
+
+---
+
+## 第三十六阶段：Phy 2.1 可拔插自定义多格式导出插件 (`InVivoCustomExportPlugin`) 与 `v1.x` 扁平分发同步 (2026-12-06)
+
+1. **零侵入双端架构**：新增独立 [`plugins/invivo_export_plugins.py`](../plugins/invivo_export_plugins.py) 与 [`plugins/invivo_exporters/`](../plugins/invivo_exporters/)（不依赖 `neuroflow_ephys`，同时保持 [`invivo_tetrode_plugins.py`](../plugins/invivo_tetrode_plugins.py) SHA-256 `b13c8103242aa3ae` 逐字节不变）。
+2. **11 种官方下游导出器 + 用户热插拔扩展**：覆盖 `nwb`（`pynwb`）、`pynapple`（`TsGroup`）、`ibl_alf`（非破坏性 `EphysAlfCreator` + 稀疏/子集回退）、`matlab` / `cellexplorer`（`scipy.io.savemat`）、`hdf5`（`h5py`）、`tabular`（`pandas`/`pyarrow`/`openpyxl`）、`xarray_netcdf`（`xarray`+`netCDF4`）、`spikeinterface`（`NpzSortingExtractor`）、`neo`（`NeoMatlabIO`+可选 `NixIO`）与 `clusterless`（4 通道峰幅值 Mark），并支持在 `~/.phy/invivo_exporters/custom/*.py` 放入自定义 `BaseExporter` 子类。
+3. **PyQt5 交互弹窗、保存钩子与无头 CLI**：Phy 内按 `Ctrl+Shift+E` 打开 3 页签导出窗口（支持预设保存 `~/.phy/invivo_export_presets.json`、可选 `Ctrl+S` 自动导出、可选 `DLC`/试次/`TTL` 挂载、可选 `catalog.sqlite` 回写）；命令行提供 `nf-ephys export` 与 `scripts/export_phy_results.py`。
+4. **双分支同步**：已同步更新 `v1.x` 扁平脚本分支并重建 `invivo_ephys_preprocessing.zip`。
+
+---
+
+## 第三十七阶段：UMAP+HDBSCAN `scikit-learn >= 1.8` 兼容修复、模块化 Phy 人工核验/去噪/官方 QC 插件套件与现场 UX 护盾 (2026-12-22)
+
+1. **UMAP + HDBSCAN `force_all_finite` 崩溃根治 (`plugins/invivo_tetrode_plugins.py`)**：
+   - 定位根因为 `scikit-learn >= 1.8` 移除 `check_array(..., force_all_finite=...)` 关键字参数；新增作用域安全兼容垫片 `_sklearn_force_all_finite_compat()`，并在 `_recluster_umap_hdbscan()` 中优先切换至 `sklearn.cluster.HDBSCAN`（`n_jobs=1`），无需降级实验室环境即可稳定运行。
+2. **新增独立同级核验与 UX 护盾插件 (`plugins/invivo_curation_plugins.py`)**：
+   - `InVivoCurationPlugin`（9 大零冲突快捷键）：`Alt+A` 全量脉冲幅度精准截断（绕过 10k 抽样）、`Alt+R` 波形模板相关性与 L2 残差剥离、`Alt+I` 孤立森林、`Alt+L` 局部离群因子、`Alt+D` 重复脉冲与跨 Shank 同步伪影剥离、`Alt+O` 直通 HDBSCAN/OPTICS 密度聚类、`Alt+S` 时间漂移与时段窗口拆分、`Alt+P` 多簇合并体检诊断器（CCG + 模板相似 + 漂移接力 + 一键 Merge）、`Alt+J` 官方 QC 套件面板（调用官方 `spikeinterface.curation.bombcell_label_units`、IBL 与 Allen OpenScope `threshold_metrics_label_units` 及 CellExplorer 分类）。
+   - `InVivoPhyUXGuardPlugin`：恢复 `ClusterView` 可见 `group` 列；新增 `Ctrl+Shift+C` 列管理器（`Minimal`/`Standard`/`All` 预设，避免列过多）；拦截 `AmplitudeView` 在 split/merge/undo 后的 `KeyError` 崩溃并放宽 `panzoom` Y 轴缩放边界至 `(-2, -1e4, +2, +1e4)`。
+3. **工具链与双分支同步**：
+   - 同步更新 `scripts/install_phy_plugins.py`、`scripts/launch_phy.py`（Windows 长路径自动 `PHY_DISABLE_CACHE=1` 护盾）、`scripts/invivo_gui/spec_loader.py`、`src/neuroflow_ephys/cli.py`（新增 `nf-ephys phy`）、`tests/test_phy_curation_plugins.py` 与双语文档，并同步至 `v1.x` 扁平分发包与 `invivo_ephys_preprocessing.zip`。
+
+
+

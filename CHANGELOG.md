@@ -1,14 +1,51 @@
 # Changelog
 
-All notable changes to the **In-Vivo Electrophysiology Suite** are documented in this file.
-For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`SCRIPT_ITERATION_HISTORY.md`](SCRIPT_ITERATION_HISTORY.md).
+All notable changes to the **In-Vivo Electrophysiology Suite (`neuroflow_ephys`)** are documented in this file.
+For detailed engineering notes, mathematical proofs, and real-data benchmark logs, see [`docs/SCRIPT_ITERATION_HISTORY.md`](docs/SCRIPT_ITERATION_HISTORY.md).
 
-## [1.x] - 2026-12-06
+## [Unreleased]
 
 ### Added
-- **Pluggable Phy 2.1 Custom Export Plugin (`invivo_export_plugins.py`, `invivo_exporters/`) & CLI (`export_phy_results.py`)**:
-  - Synced from `main` into the flat-script `v1.x` bundle: `Ctrl+Shift+E` 3-tab PyQt5 export dialog + optional `Ctrl+S` auto-export hook + 11 built-in official exporters (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`) + custom drop-in plugins (`~/.phy/invivo_exporters/custom/`).
-  - Updated `install_phy_plugins.py` and `launch_phy.py` to deploy and register `InVivoCustomExportPlugin`.
+- **Modular Phy 2.1 Curation, Denoising, Official QC & UX Guard Plugins (`plugins/invivo_curation_plugins.py`)**:
+  - Added `InVivoCurationPlugin` with 9 zero-conflict shortcuts (`Alt+A` Full-Spike Amplitude Cutoff, `Alt+R` Waveform Match & L2 Residual Stripper, `Alt+I` Isolation Forest, `Alt+L` Local Outlier Factor, `Alt+D` Duplicate & Multi-Shank Sync Artifact Peeler, `Alt+O` Direct `sklearn` HDBSCAN/OPTICS Density Split, `Alt+S` Time-Drift/Epoch Splitter, `Alt+P` Pairwise Merge Readiness Inspector, and `Alt+J` On-Demand Official QC Suite using `spikeinterface.curation.bombcell_label_units`, IBL & Allen OpenScope `threshold_metrics_label_units`, and CellExplorer rules).
+  - Added `InVivoPhyUXGuardPlugin`: restores visible `group` column in `ClusterView`, adds `Ctrl+Shift+C` Column Manager (`Minimal`/`Standard`/`All` presets in `~/.phy/invivo_column_prefs.json`), guards `AmplitudeView.plot` against stale `cluster_id` `KeyError` after split/merge/undo, and widens `panzoom` Y-bounds to `(-2, -1e4, +2, +1e4)` while preserving `quantile=0.99`.
+  - Added `nf-ephys phy` CLI subcommand (`src/neuroflow_ephys/cli.py`) and Windows `MAX_PATH` (`PHY_DISABLE_CACHE=1`) auto-guard in `scripts/launch_phy.py` (with `--keep-phy-cache` override).
+
+### Fixed
+- **UMAP + HDBSCAN `scikit-learn >= 1.8` Compatibility (`plugins/invivo_tetrode_plugins.py`)**:
+  - Added `_sklearn_force_all_finite_compat()` bridging `force_all_finite` → `ensure_all_finite` for `umap-learn` / `hdbscan`, and switched `_recluster_umap_hdbscan()` to prefer built-in `sklearn.cluster.HDBSCAN` (`n_jobs=1`).
+
+### Added (Earlier Unreleased)
+- **Official ProbeInterface Custom Tetrode Channel Grouping (`scripts/tetrode_grouping.py` & `probes/tetrode_grouping.py`)**:
+  - Added `--channel-groups` (0-based or 1-based via `--channel-index-base`), `--probe-file` (`.json`/`.prb`), and 2–4 wire variable group size support across continuous tetrode sorting (`ProbeConfig`, `builders.py`, `sort_continuous_tetrode.py`), all 4 `.plx` snippet engines (`ms5_aligned`, `waveclus3`, `ms5_scheme1`, `sort_tetrode_snippets`), and the PyQt5 GUI (`TetrodeGroupEditorWidget`).
+  - Fixed `attach_probe` / `builders.py` so multi-probe `ProbeGroup` files preserve all probes and `set_probegroup` maps `group`/`shank_id` in device-channel order rather than unmapped contact order.
+- **Standalone PyQt5 Desktop Workbench GUI (`scripts/launch_gui.py`, `scripts/launch_gui.bat`, `scripts/invivo_gui/`, `nf-ephys gui`)**:
+  - Exposes 100% of CLI parameters across all 12 tools, drag-and-drop batch multi-file concurrent execution, live streaming logs, Matplotlib QC/unit inspector, 2D probe preview, and `.plx` diagnostics.
+- **Pluggable Phy 2.1 Custom Export Plugin (`InVivoCustomExportPlugin`) & Headless CLI (`nf-ephys export` / `scripts/export_phy_results.py`)**:
+  - Added standalone `plugins/invivo_exporters/` package with 11 built-in official exporters (`nwb`, `pynapple`, `ibl_alf`, `matlab`, `cellexplorer`, `hdf5`, `tabular`, `xarray_netcdf`, `spikeinterface`, `neo`, `clusterless`) plus dynamic `custom/*.py` discovery.
+  - Added 3-tab PyQt5 export dialog (`Ctrl+Shift+E`), optional `save_clustering` (`Ctrl+S`) auto-export hook, Tetrode 4-ch Clusterless Mark extraction, and optional external DLC / Trial Events / TTL attachments.
+  - Updated `install_phy_plugins.py` and `launch_phy.py`, wired `export/hooks.py` & `nf-ephys export`, and synced the flat-script `v1.x` branch.
+
+### Changed
+- **Official `spikeinterface.curation` Unit Labeling**: Replaced the manual 4-term QC boolean mask in `postprocess/analyzer.py` with official `spikeinterface.curation.threshold_metrics_label_units` (default) plus optional `bombcell_label_units` and `unitrefine_label_units` modes via `PostprocessConfig.curation_method`.
+
+## [2.0.0] - 2026-12-06
+
+### Added
+- **`neuroflow_ephys` Modular Package & `nf-ephys` CLI**: Refactored the suite into a `src/neuroflow_ephys/` PEP 621 package (`core/`, `config/`, `io/`, `probes/`, `preprocess/`, `sort/`, `postprocess/`, `export/`, `pipeline/`, `catalog/`, `engines/`) with `nf-ephys` subcommands (`run`, `schema`, `catalog`, `sort-continuous`, `sort-snippets`, `convert-mclust`, `install-plugins`) and standard `recipes/*.yaml` configurations (`PipelineConfig`).
+- **4-Layer NAS-Portable Storage & Relational Catalog**:
+  - Added `.env.example` and `core/paths.py` supporting `EPHYS_DATA_ROOT`, `EPHYS_OUTPUT_ROOT`, `EPHYS_SCRATCH_ROOT`, and `EPHYS_CATALOG_DB` with portable relative-path recording in `run_manifest.json`.
+  - Added 10-table SQLModel SQLite `CatalogStore` (`Lab`, `Subject`, `Session`, `ProbeInsertion`, `Recording`, `ParamSet`, `PreprocessingRun`, `SortingRun`, `Curation`, `UnitMetric`) with `sync_phy_curation()` and `rebuild_from_root()`.
+  - Added optional DataJoint + Elements (`element-lab`, `element-animal`, `element-session`, plus `ProbeInsertion`, `Recording`, `ParamSet`, `SortingRun` via `activate_pipeline()`) MySQL 8.0 integration (`catalog/dj_pipeline.py` and `docker/docker-compose.yml`).
+- **Continuous Preprocessing, Sorter & Post-Processing Upgrades**:
+  - Added `highpass`/`bandpass` selection, `destripe` (IBL spatial destriping), `detect_and_remove_artifacts` (`saturation`/`envelope` + `artifact_method_kwargs`), and `max_bad_channel_fraction` circuit breaker (`allow_high_bad_fraction`).
+  - Added official `spykingcircus2` and `lupin` continuous sorters, `amplitude_scalings`, `l1` template similarity, and `remove_redundant_units` post-processing.
+- **Agent-Agnostic Documentation & Split Envs**: Added `AGENTS.md`, `CLAUDE.md`, `docs/adr/0001..0004.md`, `env/env-core.yml`, `env/env-phy.yml`, `docker/Dockerfile` (headless CPU/GPU compute image + Compose `runner` profile), comprehensive multi-env / `uv` / `conda-pack` / Apptainer / NAS 4-root deployment guides in `README.md` & `README_CN.md`, and `tests/` (`pytest`).
+- **SHA-1 Git Migration & Lightweight CI**: Migrated repository object format from SHA-256 to SHA-1, restored `actions/checkout@v4` in `.github/workflows/ci.yml`, and made `spikeinterface` imports lazy across `neuroflow_ephys.__init__` and `core/compat.py`.
+
+### Changed
+- Preserved all 5 legacy snippet/MClust engines (`src/neuroflow_ephys/engines/*.py`) and Phy plugin (`plugins/invivo_tetrode_plugins.py`) bit-for-bit via Strangler-Fig adapters and thin `scripts/` CLI wrappers.
+- Retired manual `invivo_ephys_preprocessing.zip` bundling in favor of `pip install -e .` and GitHub Releases (`v1.0.0` and `v1.1.0` tags preserved).
 
 ## [1.1.0] - 2026-12-02
 
