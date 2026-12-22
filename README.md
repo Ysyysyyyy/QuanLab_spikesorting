@@ -689,8 +689,8 @@ python scripts/convert_mclust_to_phy.py `
 
 | Script | Command | Parameters & Purpose |
 | :--- | :--- | :--- |
-| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | Deploys `invivo_tetrode_plugins.py` → `~/.phy/plugins/`, `bin/klustakwik.exe` → `~/.phy/klustakwik.exe`, and `wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`; runs subprocess smoke checks on both C++ binaries and writes `~/.phy/phy_config.py`. |
-| **`launch_phy.py`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | Bypasses Windows WDAC/Device Guard `.exe` blocks, applies Traitlets 5.x `LazyConfigValue` hotfix, and sets `--n-spikes-waveforms` (default `5000`). Supports Phy CLI passthrough (`--clear-state`, `--clear-cache`). |
+| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | Deploys `invivo_tetrode_plugins.py`, `invivo_curation_plugins.py`, `invivo_export_plugins.py`, `bin/klustakwik.exe`, and `wave_clus/SPC/cluster_64.exe` into `~/.phy/`; verifies C++ binaries and writes `~/.phy/phy_config.py`. |
+| **`launch_phy.py`** / **`nf-ephys phy`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | Bypasses Windows WDAC/Device Guard `.exe` blocks, auto-sets `PHY_DISABLE_CACHE=1` on long Windows paths (`>=100` chars, override with `--keep-phy-cache`), applies Traitlets 5.x `LazyConfigValue` hotfix, and sets `--n-spikes-waveforms` (default `5000`). |
 | **`cache_phy_waveforms.py`** | `python scripts/cache_phy_waveforms.py --result-dir "path/to/output"` | Pre-computes `_phy_spikes_subset.*.npy` from an existing `sorting_analyzer/` + `phy_export/` directory (`--result-dir`, required) to eliminate Phy disk-seek lag. |
 | **`check_plx_duration.py`** | `python scripts/check_plx_duration.py "path/to/file.plx"` | Positional `plx_path`: inspects Plexon `.plx` clock rate, total spikes, hardware Stop event, and continuous LFP stream duration. |
 
@@ -714,8 +714,24 @@ All 9 re-clustering shortcuts support **single-cluster** and **multi-cluster joi
 | **`Ctrl + Z`** | **Atomic Undo** | Instant atomic rollback of any split/merge via `controller.supervisor.actions`. |
 
 **Dynamic `ClusterView` Columns (`InVivoTetrodeMetricsPlugin`)**: `isi_viol` ($< 1.5\,\text{ms}$), `fr` (Hz), `t2p_ms` (trough-to-peak ms), `burst_idx` ($\text{mean}(\text{ACG}_{3\text{–}5\,\text{ms}}) / \text{mean}(\text{ACG}_{200\text{–}300\,\text{ms}})$), `cell_type` (`Pyr` / `Int` / `SUA` / `MUA`).
+- **UMAP + HDBSCAN `scikit-learn >= 1.8` Compatibility**: `_recluster_umap_hdbscan` bridges `force_all_finite` → `ensure_all_finite` via `_sklearn_force_all_finite_compat()` and prefers built-in `sklearn.cluster.HDBSCAN` (`n_jobs=1`).
 
-### 9.1 Pluggable Custom Export Plugin & CLI (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
+### 9.1 Modular Denoising, Density Curation, Official QC & UX Guard (`invivo_curation_plugins.py`)
+
+| Shortcut | Tool (`InVivoCurationPlugin` / `InVivoPhyUXGuardPlugin`) | Key Capabilities & Official Backends |
+| :--- | :--- | :--- |
+| **`Alt + A`** | **Full-Spike Amplitude Cutoff** | `mad`, `iqr`, `percentile`, `manual`, `use_abs` across 100% of live spikes (bypasses `AmplitudeView` 10k display subsampling). |
+| **`Alt + R`** | **Waveform Match & L2 Residual** | Extracts waveforms (`raw_waveforms.npy` → `_phy_spikes_subset` → `model.traces`) and strips low Pearson $r$ / high L2 residual / PTP outliers. |
+| **`Alt + I`** | **Isolation Forest Stripper** | `sklearn.ensemble.IsolationForest` (`n_jobs=1`) for skewed / bursting-attenuation clusters. |
+| **`Alt + L`** | **Local Outlier Factor (LOF)** | `sklearn.neighbors.LocalOutlierFactor` (`n_jobs=1`, `novelty=True` subsample extension >50k) for curved manifolds & sparse bridges. |
+| **`Alt + D`** | **Duplicate & Sync Artifact Peeler** | Peels `<0.3 ms` duplicate detections and global multi-shank synchronous movement/EMG clicks (`<0.5 ms`, `>= min_sync_shanks`). |
+| **`Alt + O`** | **Direct HDBSCAN / OPTICS** | Built-in `sklearn.cluster.HDBSCAN` / `OPTICS` in PC space without UMAP distortion (clustering + `-1` halo stripping). |
+| **`Alt + S`** | **Time-Drift & Epoch Splitter** | `epoch_window`, `time_cut`, or joint `time_feature_cluster` (`GaussianMixture` / `KMeans`) for electrode drift & artifact epochs. |
+| **`Alt + P`** | **Pairwise Merge Inspector** | Template cosine/L1 similarity, vectorized CCG refractory dip ratio, burst asymmetry, temporal drift overlap, and one-click `Merge`. |
+| **`Alt + J`** | **Official QC Suite Inspector** | On-demand official `spikeinterface.curation.bombcell_label_units`, IBL & Allen OpenScope `threshold_metrics_label_units`, and CellExplorer classification (`Narrow Interneuron` / `Wide Interneuron` / `Pyramidal Cell`) with batch `Move` & `.tsv` export. |
+| **`Ctrl + Shift + C`** | **ClusterView Column Manager** | `InVivoPhyUXGuardPlugin`: restores visible `group` column, adds `Minimal` / `Standard` / `All` column presets (`~/.phy/invivo_column_prefs.json`), guards `AmplitudeView` against `KeyError` after split/merge/undo, and unlocks `panzoom` Y-bounds `(-2, -1e4, +2, +1e4)`. |
+
+### 9.2 Pluggable Custom Export Plugin & CLI (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
 
 Press **`Ctrl + Shift + E`** (or **File → Export Curated Results...**) inside Phy 2.1—or run `nf-ephys export` / `python scripts/export_phy_results.py` headlessly—to export curated spikes, waveforms, ACG/ISI, Tetrode 4-ch Clusterless marks, and optional external DLC/trial/TTL attachments into 11 official downstream formats:
 

@@ -88,7 +88,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("--output-dir", type=str, default="./mclust_phy_results")
 
     # 7. nf-ephys install-plugins
-    sub.add_parser("install-plugins", help="Install Phy 2.1 tetrode + custom export plugins & binaries into ~/.phy/.")
+    sub.add_parser("install-plugins", help="Install Phy 2.1 tetrode, curation/QC, and custom export plugins & binaries into ~/.phy/.")
+
+    # 8. nf-ephys phy (forwards to scripts/launch_phy.py)
+    sub.add_parser(
+        "phy",
+        help="Launch Phy 2.1 TemplateGUI via launch_phy.py (with Windows MAX_PATH, UX Guard, curation & export plugins).",
+        add_help=False,
+    )
 
     # 8. nf-ephys export (forwards to standalone scripts/export_phy_results.py / invivo_exporters)
     sub.add_parser(
@@ -236,6 +243,17 @@ def main(argv: list[str] | None = None) -> int:
 
         subprocess.run([sys.executable, str(installer)], check=True)
         return 0
+
+    if args.command == "phy":
+        resolver = PathResolver.from_env()
+        repo = resolver.repo_root or Path(__file__).resolve().parents[2]
+        launcher = repo / "scripts" / "launch_phy.py"
+        if not launcher.is_file():
+            raise FileNotFoundError(f"Could not locate launch_phy.py at {launcher}")
+        import subprocess
+
+        proc = subprocess.run([sys.executable, str(launcher), *unknown])
+        return int(proc.returncode)
 
     if args.command == "export":
         resolver = PathResolver.from_env()

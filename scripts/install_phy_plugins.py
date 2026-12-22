@@ -43,6 +43,14 @@ def check_dependencies() -> bool:
     all_ok = True
     missing = []
     for mod_name, pkg_name in REQUIRED_PACKAGES:
+        if mod_name == "hdbscan":
+            try:
+                from sklearn.cluster import HDBSCAN as _SkHdbscan  # noqa: F401
+
+                print("  [OK] Found dependency: HDBSCAN (scikit-learn built-in)")
+                continue
+            except ImportError:
+                pass
         try:
             importlib.import_module(mod_name)
             print(f"  [OK] Found dependency: {pkg_name}")
@@ -106,6 +114,24 @@ def deploy_plugin_file() -> Path:
     if export_src:
         shutil.copy2(export_src, export_dest)
         print(f"  [SUCCESS] Copied custom export plugin:\n    {export_src} -> {export_dest}")
+
+    # Deploy modular curation, denoising, official QC & UX guard plugins
+    curation_dest = plugins_dir / "invivo_curation_plugins.py"
+    curation_src = next(
+        (
+            c
+            for c in (
+                repo_dir / "plugins" / "invivo_curation_plugins.py",
+                script_dir / "invivo_curation_plugins.py",
+                curation_dest,
+            )
+            if c.exists() and c != curation_dest
+        ),
+        None,
+    )
+    if curation_src:
+        shutil.copy2(curation_src, curation_dest)
+        print(f"  [SUCCESS] Copied curation & QC plugin:\n    {curation_src} -> {curation_dest}")
 
     exporters_src = next(
         (
@@ -301,6 +327,8 @@ def patch_phy_config() -> Path:
     config_file = phy_dir / "phy_config.py"
 
     target_plugins = ["TetrodeReclusterPlugin", "InVivoTetrodeMetricsPlugin"]
+    if (plugins_dir / "invivo_curation_plugins.py").is_file():
+        target_plugins.extend(["InVivoCurationPlugin", "InVivoPhyUXGuardPlugin"])
     if (plugins_dir / "invivo_export_plugins.py").is_file():
         target_plugins.append("InVivoCustomExportPlugin")
 
@@ -359,6 +387,18 @@ def print_summary():
     print("    - [X]       : Robust Ledoit-Wolf / MCD Mahalanobis Outlier Stripping")
     print("    - [B]       : Bayesian BIC-GMM Model Selection Split (1..K BIC search)")
     print("    - [Y]       : Official MountainSort 5 ISO-SPLIT 6 Dip-Test Split")
+    print("\n  [MANUAL CURATION, DENOISING & OFFICIAL QC (InVivoCurationPlugin)]:")
+    print("    - [Alt + A] : Full-Spike Amplitude Cutoff / MAD-IQR Stripper (bypasses 10k subsampling)")
+    print("    - [Alt + R] : Waveform Template Match (Pearson r) & L2 Residual Stripper")
+    print("    - [Alt + I] : Isolation Forest Non-Parametric Halo Outlier Stripper")
+    print("    - [Alt + L] : Local Outlier Factor (LOF) Density Stripper")
+    print("    - [Alt + D] : Duplicate (<0.3ms) & Cross-Channel Sync Artifact Peeler")
+    print("    - [Alt + O] : Direct HDBSCAN / OPTICS Density Split (sklearn built-in)")
+    print("    - [Alt + S] : Time-Drift & Epoch Window Splitter")
+    print("    - [Alt + P] : Pairwise Merge Readiness Inspector (CCG + Similarity + Drift)")
+    print("    - [Alt + J] : Official QC Suite (Bombcell / IBL / Allen OpenScope / CellExplorer)")
+    print("\n  [UX GUARDS & EXPORT]:")
+    print("    - [Ctrl+Shift+C] : ClusterView Column Manager (Minimal / Standard / All presets)")
     print("    - [Ctrl+Z]       : 100% Atomic Undo for all split and merge actions!")
     print("    - [Ctrl+Shift+E] : Open Custom Multi-Format Export Dialog (NWB/Pynapple/ALF/MAT/HDF5/Parquet/NetCDF/Clusterless)")
     print("\n  [DYNAMIC IN-VIVO METRIC COLUMNS (Auto-calculated in ClusterView)]:")

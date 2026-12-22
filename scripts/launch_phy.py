@@ -15,6 +15,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -30,11 +31,14 @@ def ensure_phy_waveform_config(n_spikes_waveforms: int = 1000) -> None:
         plugins_dir = phy_dir / "plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
         plugin_file = plugins_dir / "invivo_tetrode_plugins.py"
+        curation_plugin_file = plugins_dir / "invivo_curation_plugins.py"
         export_plugin_file = plugins_dir / "invivo_export_plugins.py"
 
         plugins_list = []
         if plugin_file.exists():
             plugins_list = ['TetrodeReclusterPlugin', 'InVivoTetrodeMetricsPlugin']
+        if curation_plugin_file.exists():
+            plugins_list.extend(['InVivoCurationPlugin', 'InVivoPhyUXGuardPlugin'])
         if export_plugin_file.exists():
             plugins_list.append('InVivoCustomExportPlugin')
             
@@ -132,13 +136,15 @@ def apply_traitlets_lazy_config_hotfix(n_spikes: int = 1000) -> None:
 def main() -> None:
     raw_args = sys.argv[1:]
     if not raw_args or raw_args[0] in ("-h", "--help"):
-        print("Usage: python launch_phy.py <path_to_params.py> [--n-spikes-waveforms N] [phy template-gui options...]")
+        print("Usage: python launch_phy.py <path_to_params.py> [--n-spikes-waveforms N] [--keep-phy-cache] [phy template-gui options...]")
         print("  --n-spikes-waveforms N   Number of waveforms per cluster in Phy WaveformView (default: 5000)")
+        print("  --keep-phy-cache         Keep Phy joblib disk cache enabled even on long Windows paths")
         sys.exit(0 if raw_args else 1)
 
     n_spikes = 5000
+    keep_phy_cache = False
 
-    # Parse optional --n-spikes-waveforms flag
+    # Parse optional flags
     filtered_args = []
     i = 0
     while i < len(raw_args):
@@ -154,9 +160,24 @@ def main() -> None:
             except ValueError:
                 pass
             i += 1
+        elif raw_args[i] == "--keep-phy-cache":
+            keep_phy_cache = True
+            i += 1
         else:
             filtered_args.append(raw_args[i])
             i += 1
+
+    # Windows MAX_PATH (260-char) guard for joblib cache inside long dataset directories
+    if os.name == "nt" and not keep_phy_cache and "PHY_DISABLE_CACHE" not in os.environ:
+        target_cand = next((Path(a) for a in filtered_args if not a.startswith("-") and a != "template-gui"), None)
+        if target_cand is not None:
+            resolved_dir = target_cand.parent if target_cand.name.endswith(".py") else target_cand
+            if len(str(resolved_dir.resolve())) >= 100:
+                os.environ["PHY_DISABLE_CACHE"] = "1"
+                print(
+                    f"[WIN-PATH GUARD] Path length ({len(str(resolved_dir.resolve()))} chars) >= 100; "
+                    "auto-set PHY_DISABLE_CACHE=1 to prevent joblib 260-char MAX_PATH errors."
+                )
 
     # Apply configuration and Traitlets 5.x compatibility hotfixes
     ensure_phy_waveform_config(n_spikes)
@@ -189,6 +210,17 @@ def main() -> None:
     print("    - Press 'x'     (Mahalanobis)     : Robust MCD / Ledoit-Wolf halo outlier stripping (5 params)")
     print("    - Press 'b'     (BIC-GMM)         : Bayesian GMM model-selection split (9 params)")
     print("    - Press 'y'     (ISO-SPLIT 6)     : MountainSort 5 recursive dip-test split (4 params)")
+    print("  [MANUAL CURATION, DENOISING & OFFICIAL QC]:")
+    print("    - Press 'Alt+A' (Amp Cutoff)      : Full-spike MAD/IQR/Percentile/Manual amplitude stripper")
+    print("    - Press 'Alt+R' (Waveform Match)  : Template Pearson r & L2 residual outlier stripper")
+    print("    - Press 'Alt+I' (IsoForest)       : Isolation Forest non-parametric halo stripper")
+    print("    - Press 'Alt+L' (LOF)             : Local Outlier Factor density-ratio halo stripper")
+    print("    - Press 'Alt+D' (Dup & Sync)      : <0.3ms duplicate & multi-shank sync artifact peeler")
+    print("    - Press 'Alt+O' (Direct Density)  : Built-in sklearn HDBSCAN / OPTICS split (no UMAP)")
+    print("    - Press 'Alt+S' (Time Drift)      : Epoch window / time-cut / joint time+PC drift split")
+    print("    - Press 'Alt+P' (Merge Inspector) : Pairwise CCG + template similarity + drift check")
+    print("    - Press 'Alt+J' (Official QC)     : Bombcell / IBL / Allen OpenScope / CellExplorer")
+    print("    - Press 'Ctrl+Shift+C' (Columns)  : ClusterView Column Manager (Minimal/Standard/All)")
     print("    - Press 'Ctrl + Z' (Undo)         : Instantly undo any split or curation action (Atomic)!")
     print("    - Press 'Ctrl+Shift+E' (Export)   : Open Custom Multi-Format Export GUI (NWB/Pynapple/ALF/MAT/HDF5/Parquet/NetCDF)")
     print("")

@@ -30,7 +30,7 @@ This file is the **single canonical source of truth** for human contributors and
   - Enforce `nblocks=0` and `do_CAR=False` for Kilosort 4 on microwire tetrodes when preprocessing already ran CMR.
   - Align `cluster_group.tsv` to Phy's 0-based `cluster_id` via `cluster_si_unit_ids.tsv`.
   - Always close `phylib.io.model.load_model` handles in `finally:` (`model.close()`) to prevent Windows memmap locks.
-- **Protected Legacy Kernels**: Do **NOT** modify `src/neuroflow_ephys/engines/*.py` or `plugins/invivo_tetrode_plugins.py` unless explicitly requested for those files; they are regression-protected by SHA-256 baselines.
+- **Protected Legacy Kernels**: Do **NOT** modify `src/neuroflow_ephys/engines/*.py` or `plugins/invivo_tetrode_plugins.py` unless explicitly requested for those files; they are regression-protected by SHA-256 baselines. (Authorized update on `plugins/invivo_tetrode_plugins.py` for UMAP+HDBSCAN `sklearn >= 1.8` `force_all_finite` compatibility; new curation/denoising/QC tools live in modular sibling `plugins/invivo_curation_plugins.py`.)
 - **Portable Paths & Secrets**: Never commit `.env`, `*.sqlite`, `*.db`, or raw recordings. Never store SQLite DBs on SMB network shares.
 
 ## 3. Verification Commands

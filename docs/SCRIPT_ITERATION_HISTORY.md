@@ -2223,5 +2223,17 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 3. **PyQt5 交互弹窗、保存钩子与无头 CLI**：Phy 内按 `Ctrl+Shift+E` 打开 3 页签导出窗口（支持预设保存 `~/.phy/invivo_export_presets.json`、可选 `Ctrl+S` 自动导出、可选 `DLC`/试次/`TTL` 挂载、可选 `catalog.sqlite` 回写）；命令行提供 `nf-ephys export` 与 `scripts/export_phy_results.py`。
 4. **双分支同步**：已同步更新 `v1.x` 扁平脚本分支并重建 `invivo_ephys_preprocessing.zip`。
 
+---
+
+## 第三十七阶段：UMAP+HDBSCAN `scikit-learn >= 1.8` 兼容修复、模块化 Phy 人工核验/去噪/官方 QC 插件套件与现场 UX 护盾 (2026-12-22)
+
+1. **UMAP + HDBSCAN `force_all_finite` 崩溃根治 (`plugins/invivo_tetrode_plugins.py`)**：
+   - 定位根因为 `scikit-learn >= 1.8` 移除 `check_array(..., force_all_finite=...)` 关键字参数；新增作用域安全兼容垫片 `_sklearn_force_all_finite_compat()`，并在 `_recluster_umap_hdbscan()` 中优先切换至 `sklearn.cluster.HDBSCAN`（`n_jobs=1`），无需降级实验室环境即可稳定运行。
+2. **新增独立同级核验与 UX 护盾插件 (`plugins/invivo_curation_plugins.py`)**：
+   - `InVivoCurationPlugin`（9 大零冲突快捷键）：`Alt+A` 全量脉冲幅度精准截断（绕过 10k 抽样）、`Alt+R` 波形模板相关性与 L2 残差剥离、`Alt+I` 孤立森林、`Alt+L` 局部离群因子、`Alt+D` 重复脉冲与跨 Shank 同步伪影剥离、`Alt+O` 直通 HDBSCAN/OPTICS 密度聚类、`Alt+S` 时间漂移与时段窗口拆分、`Alt+P` 多簇合并体检诊断器（CCG + 模板相似 + 漂移接力 + 一键 Merge）、`Alt+J` 官方 QC 套件面板（调用官方 `spikeinterface.curation.bombcell_label_units`、IBL 与 Allen OpenScope `threshold_metrics_label_units` 及 CellExplorer 分类）。
+   - `InVivoPhyUXGuardPlugin`：恢复 `ClusterView` 可见 `group` 列；新增 `Ctrl+Shift+C` 列管理器（`Minimal`/`Standard`/`All` 预设，避免列过多）；拦截 `AmplitudeView` 在 split/merge/undo 后的 `KeyError` 崩溃并放宽 `panzoom` Y 轴缩放边界至 `(-2, -1e4, +2, +1e4)`。
+3. **工具链与双分支同步**：
+   - 同步更新 `scripts/install_phy_plugins.py`、`scripts/launch_phy.py`（Windows 长路径自动 `PHY_DISABLE_CACHE=1` 护盾）、`scripts/invivo_gui/spec_loader.py`、`src/neuroflow_ephys/cli.py`（新增 `nf-ephys phy`）、`tests/test_phy_curation_plugins.py` 与双语文档，并同步至 `v1.x` 扁平分发包与 `invivo_ephys_preprocessing.zip`。
+
 
 

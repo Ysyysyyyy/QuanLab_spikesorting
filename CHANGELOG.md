@@ -6,6 +6,16 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 ## [Unreleased]
 
 ### Added
+- **Modular Phy 2.1 Curation, Denoising, Official QC & UX Guard Plugins (`plugins/invivo_curation_plugins.py`)**:
+  - Added `InVivoCurationPlugin` with 9 zero-conflict shortcuts (`Alt+A` Full-Spike Amplitude Cutoff, `Alt+R` Waveform Match & L2 Residual Stripper, `Alt+I` Isolation Forest, `Alt+L` Local Outlier Factor, `Alt+D` Duplicate & Multi-Shank Sync Artifact Peeler, `Alt+O` Direct `sklearn` HDBSCAN/OPTICS Density Split, `Alt+S` Time-Drift/Epoch Splitter, `Alt+P` Pairwise Merge Readiness Inspector, and `Alt+J` On-Demand Official QC Suite using `spikeinterface.curation.bombcell_label_units`, IBL & Allen OpenScope `threshold_metrics_label_units`, and CellExplorer rules).
+  - Added `InVivoPhyUXGuardPlugin`: restores visible `group` column in `ClusterView`, adds `Ctrl+Shift+C` Column Manager (`Minimal`/`Standard`/`All` presets in `~/.phy/invivo_column_prefs.json`), guards `AmplitudeView.plot` against stale `cluster_id` `KeyError` after split/merge/undo, and widens `panzoom` Y-bounds to `(-2, -1e4, +2, +1e4)` while preserving `quantile=0.99`.
+  - Added `nf-ephys phy` CLI subcommand (`src/neuroflow_ephys/cli.py`) and Windows `MAX_PATH` (`PHY_DISABLE_CACHE=1`) auto-guard in `scripts/launch_phy.py` (with `--keep-phy-cache` override).
+
+### Fixed
+- **UMAP + HDBSCAN `scikit-learn >= 1.8` Compatibility (`plugins/invivo_tetrode_plugins.py`)**:
+  - Added `_sklearn_force_all_finite_compat()` bridging `force_all_finite` → `ensure_all_finite` for `umap-learn` / `hdbscan`, and switched `_recluster_umap_hdbscan()` to prefer built-in `sklearn.cluster.HDBSCAN` (`n_jobs=1`).
+
+### Added (Earlier Unreleased)
 - **Official ProbeInterface Custom Tetrode Channel Grouping (`scripts/tetrode_grouping.py` & `probes/tetrode_grouping.py`)**:
   - Added `--channel-groups` (0-based or 1-based via `--channel-index-base`), `--probe-file` (`.json`/`.prb`), and 2–4 wire variable group size support across continuous tetrode sorting (`ProbeConfig`, `builders.py`, `sort_continuous_tetrode.py`), all 4 `.plx` snippet engines (`ms5_aligned`, `waveclus3`, `ms5_scheme1`, `sort_tetrode_snippets`), and the PyQt5 GUI (`TetrodeGroupEditorWidget`).
   - Fixed `attach_probe` / `builders.py` so multi-probe `ProbeGroup` files preserve all probes and `set_probegroup` maps `group`/`shank_id` in device-channel order rather than unmapped contact order.

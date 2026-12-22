@@ -67,7 +67,8 @@ phy = [
     "phylib>=2.7.1",
     "PyQt5>=5.15.0",
     "umap-learn>=0.5.5",
-    "hdbscan>=0.8.33",
+    # Note: scikit-learn>=1.3 includes built-in sklearn.cluster.HDBSCAN; external hdbscan is optional fallback
+    "hdbscan>=0.8.33; python_version < '3.12'",
 ]
 dev = [
     "pytest>=7.4",

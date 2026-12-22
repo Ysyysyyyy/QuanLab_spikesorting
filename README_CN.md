@@ -684,8 +684,8 @@ python scripts/convert_mclust_to_phy.py `
 
 | 脚本 | 运行命令 | 参数与功能说明 |
 | :--- | :--- | :--- |
-| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | 自动部署 `invivo_tetrode_plugins.py` → `~/.phy/plugins/`、`bin/klustakwik.exe` → `~/.phy/klustakwik.exe`、`wave_clus/SPC/cluster_64.exe` → `~/.phy/bin/cluster_64.exe`，对两个 C++ 可执行程序做子进程冒烟测试并配置 `~/.phy/phy_config.py`。 |
-| **`launch_phy.py`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | 绕过 Windows WDAC/Device Guard 拦截，自动注入 Traitlets 5.x `LazyConfigValue` 补丁，并设置 `--n-spikes-waveforms`（默认 `5000`），透传 `--clear-state` / `--clear-cache`。 |
+| **`install_phy_plugins.py`** | `python scripts/install_phy_plugins.py` | 自动部署 `invivo_tetrode_plugins.py`、`invivo_curation_plugins.py`、`invivo_export_plugins.py`、`bin/klustakwik.exe`、`wave_clus/SPC/cluster_64.exe` 至 `~/.phy/`，完成 C++ 二进制冒烟测试并配置 `~/.phy/phy_config.py`。 |
+| **`launch_phy.py`** / **`nf-ephys phy`** | `python scripts/launch_phy.py "path/to/params.py" --n-spikes-waveforms 5000` | 绕过 Windows WDAC/Device Guard 拦截，长路径（`>=100` 字符）自动启用 `PHY_DISABLE_CACHE=1` 规避 260 字符 `MAX_PATH`（可用 `--keep-phy-cache` 关闭），自动注入 Traitlets 5.x 补丁并设置 `--n-spikes-waveforms`（默认 `5000`）。 |
 | **`cache_phy_waveforms.py`** | `python scripts/cache_phy_waveforms.py --result-dir "path/to/output"` | 必填 `--result-dir`：为已有 `sorting_analyzer/` + `phy_export/` 补算 `_phy_spikes_subset.*.npy`，消除 Phy 磁盘寻道卡顿。 |
 | **`check_plx_duration.py`** | `python scripts/check_plx_duration.py "path/to/file.plx"` | 位置参数 `plx_path`：快速检查 Plexon `.plx` 时钟频率、总脉冲数、Stop 事件与连续 LFP 时长。 |
 
@@ -709,8 +709,24 @@ python scripts/convert_mclust_to_phy.py `
 | **`Ctrl + Z`** | **原子级无损撤销** | 通过 `controller.supervisor.actions` 瞬时回退任意切分或合簇操作。 |
 
 **ClusterView 动态实时生理指标列 (`InVivoTetrodeMetricsPlugin`)**：`isi_viol`（$< 1.5\,\text{ms}$）、`fr`（Hz）、`t2p_ms`（谷峰间期 ms）、`burst_idx`（$\text{mean}(\text{ACG}_{3\text{–}5\,\text{ms}}) / \text{mean}(\text{ACG}_{200\text{–}300\,\text{ms}})$）、`cell_type`（`Pyr` / `Int` / `SUA` / `MUA`）。
+- **UMAP + HDBSCAN `scikit-learn >= 1.8` 兼容修复**：`_recluster_umap_hdbscan` 通过 `_sklearn_force_all_finite_compat()` 自动桥接 `force_all_finite` → `ensure_all_finite`，并优先使用 `scikit-learn` 原生内置 `sklearn.cluster.HDBSCAN`（`n_jobs=1`）。
 
-### 9.1 可拔插自定义导出插件与无头命令行 (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
+### 9.1 模块化人工核验去噪、官方质控与 UX 护盾 (`invivo_curation_plugins.py`)
+
+| 快捷键 | 功能模块 (`InVivoCurationPlugin` / `InVivoPhyUXGuardPlugin`) | 核心算法与官方后端 |
+| :--- | :--- | :--- |
+| **`Alt + A`** | **全量幅度精准截断器** | 支持 `mad` / `iqr` / `percentile` / `manual` / `use_abs`，直接对 100% 全量脉冲执行截断，彻底绕过 `AmplitudeView` 的 1 万点抽样限制。 |
+| **`Alt + R`** | **波形模板相关性与 L2 残差剥离** | 按 `raw_waveforms.npy` → `_phy_spikes_subset` → `model.traces` 提取多通道波形，剔除低 Pearson $r$、高归一化 L2 残差及异常峰峰值杂波。 |
+| **`Alt + I`** | **孤立森林非参数离群点剥离** | `sklearn.ensemble.IsolationForest`（`n_jobs=1`），专为偏态、爆簇幅度衰减（burst attenuation）等非高斯簇设计。 |
+| **`Alt + L`** | **局部离群因子 (LOF) 剥离** | `sklearn.neighbors.LocalOutlierFactor`（`n_jobs=1`，超 5 万点自动 `novelty=True` + KNN 扩展），精准削掉弯曲流形外围与簇间稀疏桥杂点。 |
+| **`Alt + D`** | **重复检测与跨通道同步伪影剥离** | 清理 `< 0.3 ms` 重复检测脉冲，并基于全记录时间戳识别多 Shank 同步运动/咀嚼伪影（`< 0.5 ms` 内 `>= min_sync_shanks` 个 Shank）。 |
+| **`Alt + O`** | **直通 HDBSCAN / OPTICS 密度聚类** | 直接在标准化高维 PC 空间调用 `sklearn.cluster.HDBSCAN` / `OPTICS`（无 UMAP 降维失真，分簇 + `-1` 光晕分离二合一）。 |
+| **`Alt + S`** | **时间漂移与时段窗口拆分器** | 支持 `epoch_window`（剔除伪影时段）、`time_cut` 与 `time_feature_cluster`（时间+特征联合 GMM/KMeans 漂移拆分）。 |
+| **`Alt + P`** | **多簇合并体检诊断器** | 量化展示模板余弦/L1 相似度、CCG 不应期凹陷比、Burst 非对称性、时间漂移接力重叠度及合并后预期 `isi_viol`，支持一键 `Merge`。 |
+| **`Alt + J`** | **官方多标准 QC 质控面板** | 按需计算官方 `spikeinterface.curation.bombcell_label_units`、IBL 与 Allen OpenScope `threshold_metrics_label_units` 以及 CellExplorer 神经元分型，支持一键批量写回 `group` 与导出 `.tsv`。 |
+| **`Ctrl + Shift + C`** | **ClusterView 列管理器与现场热修复** | `InVivoPhyUXGuardPlugin`：恢复可见 `group` 列，提供 `Minimal`/`Standard`/`All` 列预设（`~/.phy/invivo_column_prefs.json`），拦截 `AmplitudeView` 在 split/merge/undo 后的 `KeyError`，并解锁 `panzoom` Y 轴缩放边界 `(-2, -1e4, +2, +1e4)`。 |
+
+### 9.2 可拔插自定义导出插件与无头命令行 (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)
 
 在 Phy 2.1 中按 **`Ctrl + Shift + E`**（或点击 **File → Export Curated Results...**），或在终端运行 `nf-ephys export` / `python scripts/export_phy_results.py`，即可将人工核验后的脉冲、波形、ACG/ISI、四极管 4 通道 Clusterless Mark 以及可选外部 DLC/试次/TTL 行为学文件导出为 11 种官方下游格式：
 
