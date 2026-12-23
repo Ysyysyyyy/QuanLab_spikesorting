@@ -15,6 +15,12 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 - **UMAP + HDBSCAN `scikit-learn >= 1.8` Compatibility (`plugins/invivo_tetrode_plugins.py`)**:
   - Added `_sklearn_force_all_finite_compat()` bridging `force_all_finite` → `ensure_all_finite` for `umap-learn` / `hdbscan`, and switched `_recluster_umap_hdbscan()` to prefer built-in `sklearn.cluster.HDBSCAN` (`n_jobs=1`).
 
+### Changed
+- **Official-Native Upgrade for `InVivoCurationPlugin` (`plugins/invivo_curation_plugins.py`)**:
+  - Replaced custom CCG binning with official `phylib.stats.ccg.correlograms()` (zero spike truncation).
+  - Added live 10x-upsampled official `spikeinterface.metrics.template.metrics` computation (`get_trough_and_peak_idx`, `get_number_of_peaks`, `get_waveform_ratios`, `get_waveform_widths`, `get_waveform_baseline_flatness`, `get_exp_decay`) feeding full Bombcell `noise`/`mua`/`non-somatic` checks.
+  - Replaced CellExplorer `argmax` heuristic with exact `fit_ACG.m` triple-exponential `curve_fit` (`acg_tau_rise_ms`, `acg_fit_r2`), aligned IBL criteria to dual-condition `brainbox` (`noise_cutoff <= 5.0 or noise_cutoff_ratio <= 0.1`), added SpikeInterface `auto_merge` $Q = f(1 - 2.5C)$ gain & Wasserstein `presence_dist_s` to `Alt+P`, and added `spikeinterface.curation.find_duplicated_spikes` option (`dup_method`) to `Alt+D`.
+
 ### Added (Earlier Unreleased)
 - **Official ProbeInterface Custom Tetrode Channel Grouping (`scripts/tetrode_grouping.py` & `probes/tetrode_grouping.py`)**:
   - Added `--channel-groups` (0-based or 1-based via `--channel-index-base`), `--probe-file` (`.json`/`.prb`), and 2–4 wire variable group size support across continuous tetrode sorting (`ProbeConfig`, `builders.py`, `sort_continuous_tetrode.py`), all 4 `.plx` snippet engines (`ms5_aligned`, `waveclus3`, `ms5_scheme1`, `sort_tetrode_snippets`), and the PyQt5 GUI (`TetrodeGroupEditorWidget`).

@@ -719,11 +719,11 @@ python scripts/convert_mclust_to_phy.py `
 | **`Alt + R`** | **波形模板相关性与 L2 残差剥离** | 按 `raw_waveforms.npy` → `_phy_spikes_subset` → `model.traces` 提取多通道波形，剔除低 Pearson $r$、高归一化 L2 残差及异常峰峰值杂波。 |
 | **`Alt + I`** | **孤立森林非参数离群点剥离** | `sklearn.ensemble.IsolationForest`（`n_jobs=1`），专为偏态、爆簇幅度衰减（burst attenuation）等非高斯簇设计。 |
 | **`Alt + L`** | **局部离群因子 (LOF) 剥离** | `sklearn.neighbors.LocalOutlierFactor`（`n_jobs=1`，超 5 万点自动 `novelty=True` + KNN 扩展），精准削掉弯曲流形外围与簇间稀疏桥杂点。 |
-| **`Alt + D`** | **重复检测与跨通道同步伪影剥离** | 清理 `< 0.3 ms` 重复检测脉冲，并基于全记录时间戳识别多 Shank 同步运动/咀嚼伪影（`< 0.5 ms` 内 `>= min_sync_shanks` 个 Shank）。 |
+| **`Alt + D`** | **重复检测与跨通道同步伪影剥离** | 清理 `< 0.3 ms` 重复检测脉冲（支持特征最近中心及官方 `spikeinterface.curation.find_duplicated_spikes`），并基于全记录时间戳识别多 Shank 同步运动/咀嚼伪影。 |
 | **`Alt + O`** | **直通 HDBSCAN / OPTICS 密度聚类** | 直接在标准化高维 PC 空间调用 `sklearn.cluster.HDBSCAN` / `OPTICS`（无 UMAP 降维失真，分簇 + `-1` 光晕分离二合一）。 |
 | **`Alt + S`** | **时间漂移与时段窗口拆分器** | 支持 `epoch_window`（剔除伪影时段）、`time_cut` 与 `time_feature_cluster`（时间+特征联合 GMM/KMeans 漂移拆分）。 |
-| **`Alt + P`** | **多簇合并体检诊断器** | 量化展示模板余弦/L1 相似度、CCG 不应期凹陷比、Burst 非对称性、时间漂移接力重叠度及合并后预期 `isi_viol`，支持一键 `Merge`。 |
-| **`Alt + J`** | **官方多标准 QC 质控面板** | 按需计算官方 `spikeinterface.curation.bombcell_label_units`、IBL 与 Allen OpenScope `threshold_metrics_label_units` 以及 CellExplorer 神经元分型，支持一键批量写回 `group` 与导出 `.tsv`。 |
+| **`Alt + P`** | **多簇合并体检诊断器** | 量化展示模板余弦/L1 相似度、官方 `phylib.stats.ccg.correlograms` 不应期凹陷比、SpikeInterface `auto_merge` 质量增益分 $Q_{\text{gain}}$ 与 Wasserstein 存在距离，支持一键 `Merge`。 |
+| **`Alt + J`** | **官方多标准 QC 质控面板** | 按需计算官方 `spikeinterface.metrics.template.metrics`（10× 上采样全波形形态学指标）+ `bombcell_label_units`、IBL `brainbox` 双条件判据、Allen OpenScope 判据以及 CellExplorer（`fit_ACG.m` 三指数拟合），支持一键写回 `group` 与导出 `.tsv`。 |
 | **`Ctrl + Shift + C`** | **ClusterView 列管理器与现场热修复** | `InVivoPhyUXGuardPlugin`：恢复可见 `group` 列，提供 `Minimal`/`Standard`/`All` 列预设（`~/.phy/invivo_column_prefs.json`），拦截 `AmplitudeView` 在 split/merge/undo 后的 `KeyError`，并解锁 `panzoom` Y 轴缩放边界 `(-2, -1e4, +2, +1e4)`。 |
 
 ### 9.2 可拔插自定义导出插件与无头命令行 (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)

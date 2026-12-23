@@ -2234,6 +2234,10 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
    - `InVivoPhyUXGuardPlugin`：恢复 `ClusterView` 可见 `group` 列；新增 `Ctrl+Shift+C` 列管理器（`Minimal`/`Standard`/`All` 预设，避免列过多）；拦截 `AmplitudeView` 在 split/merge/undo 后的 `KeyError` 崩溃并放宽 `panzoom` Y 轴缩放边界至 `(-2, -1e4, +2, +1e4)`。
 3. **工具链与双分支同步**：
    - 同步更新 `scripts/install_phy_plugins.py`、`scripts/launch_phy.py`（Windows 长路径自动 `PHY_DISABLE_CACHE=1` 护盾）、`scripts/invivo_gui/spec_loader.py`、`src/neuroflow_ephys/cli.py`（新增 `nf-ephys phy`）、`tests/test_phy_curation_plugins.py` 与双语文档，并同步至 `v1.x` 扁平分发包与 `invivo_ephys_preprocessing.zip`。
+4. **官方原生算法深度对齐升级（2026-12-23）**：
+   - `Alt+P` / `Alt+J` CCG 计算全面替换为官方 `phylib.stats.ccg.correlograms()`（零截断）；
+   - `Alt+J` Bombcell 补全 `spikeinterface.metrics.template.metrics` 10× 上采样全部波形形态学指标；CellExplorer 替换为严格 `fit_ACG.m` 三指数 `curve_fit` 拟合；IBL 对齐 `brainbox` 双条件 `(noise_cutoff <= 5.0) or (noise_cutoff_ratio <= 0.1)`；
+   - `Alt+P` 合并体检接入 SpikeInterface `auto_merge` 质量增益分 $Q_{\text{gain}}$ 与 Wasserstein `presence_dist_s`；`Alt+D` 新增官方 `spikeinterface.curation.find_duplicated_spikes` 选项。
 
 
 
