@@ -210,7 +210,18 @@ def test_merge_diagnostics_same_vs_distinct_units():
     assert diag["cluster_ids"] == [0, 1]
     assert len(diag["pairs"]) == 1
     assert "verdict" in diag
+    assert "q_gain" in diag and "q_gain" in diag["pairs"][0]
+    assert "merged_rp_contam" in diag
     assert diag["merged_spikes"] > 0
+
+
+def test_duplicate_peeler_official_si_method():
+    sr = 20000.0
+    samples = np.array([1000, 1003, 5000, 5004, 10000], dtype=np.int64)
+    lbl = icp._peel_duplicate_and_sync_artifacts(
+        samples, None, sr=sr, dup_ms=0.3, dup_method="si_keep_first", peel_duplicates=True, peel_sync=False
+    )
+    assert lbl.tolist() == [0, 1, 0, 1, 0]
 
 
 def test_shortcut_zero_collision_audit():
@@ -358,12 +369,36 @@ def test_official_qc_suite_bombcell_ibl_allen_cellexplorer():
     ctrl = _make_mock_controller()
     df, meta = icp._compute_official_qc_table(ctrl, cluster_ids=[0, 1, 2])
     assert list(df.index) == [0, 1, 2]
-    for col in ("bombcell_label", "ibl_label", "allen_label", "cellexplorer_type", "presence_ratio", "rp_contamination"):
+    for col in (
+        "bombcell_label", "ibl_label", "allen_label", "cellexplorer_type",
+        "presence_ratio", "rp_contamination", "noise_cutoff_ratio",
+        "num_positive_peaks", "num_negative_peaks", "waveform_baseline_flatness",
+        "acg_tau_rise_ms", "acg_fit_r2",
+    ):
         assert col in df.columns
+    # Verify official template.metrics actually populated (non-NaN) on somatic cluster 0
+    assert np.isfinite(df.loc[0, "waveform_baseline_flatness"])
+    assert np.isfinite(df.loc[0, "peak_after_to_trough_ratio"])
     assert df.loc[0, "cellexplorer_type"] in ("Pyramidal Cell", "Wide Interneuron")
     assert df.loc[1, "cellexplorer_type"] == "Narrow Interneuron"
     assert df.loc[2, "bombcell_label"] in ("noise", "mua")
-    assert "bombcell" in meta and "ibl" in meta and "allen" in meta
+    assert "bombcell_active_metrics" in meta and "ibl" in meta and "allen" in meta
+
+
+def test_phylib_ccg_and_cellexplorer_triple_exp_fit():
+    pytest.importorskip("phylib")
+    pytest.importorskip("scipy")
+    sr = 20000.0
+    # Generate 2000 spikes with refractory + rise around tau_rise ~ 3 ms
+    rng = np.random.default_rng(42)
+    isis = rng.exponential(0.03, size=2000) + 0.002
+    samples = np.round(np.cumsum(isis) * sr).astype(np.int64)
+    counts, edges = icp._compute_ccg_official(samples, samples, sr=sr, window_ms=50.0, bin_ms=0.5, same_cluster=True)
+    assert len(counts) >= 199
+    assert counts[len(counts) // 2] == 0  # central self-pair excluded
+    tau_rise, r2 = icp._fit_cellexplorer_acg_triple_exp(samples, sr=sr)
+    assert np.isfinite(tau_rise) and tau_rise > 0.0
+    assert np.isfinite(r2)
 
 
 def test_qt_curation_dialogs_offscreen(monkeypatch):

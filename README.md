@@ -724,11 +724,11 @@ All 9 re-clustering shortcuts support **single-cluster** and **multi-cluster joi
 | **`Alt + R`** | **Waveform Match & L2 Residual** | Extracts waveforms (`raw_waveforms.npy` → `_phy_spikes_subset` → `model.traces`) and strips low Pearson $r$ / high L2 residual / PTP outliers. |
 | **`Alt + I`** | **Isolation Forest Stripper** | `sklearn.ensemble.IsolationForest` (`n_jobs=1`) for skewed / bursting-attenuation clusters. |
 | **`Alt + L`** | **Local Outlier Factor (LOF)** | `sklearn.neighbors.LocalOutlierFactor` (`n_jobs=1`, `novelty=True` subsample extension >50k) for curved manifolds & sparse bridges. |
-| **`Alt + D`** | **Duplicate & Sync Artifact Peeler** | Peels `<0.3 ms` duplicate detections and global multi-shank synchronous movement/EMG clicks (`<0.5 ms`, `>= min_sync_shanks`). |
+| **`Alt + D`** | **Duplicate & Sync Artifact Peeler** | Peels `<0.3 ms` duplicate detections (`closest_centroid` or official `spikeinterface.curation.find_duplicated_spikes`) and global multi-shank synchronous movement/EMG clicks (`<0.5 ms`, `>= min_sync_shanks`). |
 | **`Alt + O`** | **Direct HDBSCAN / OPTICS** | Built-in `sklearn.cluster.HDBSCAN` / `OPTICS` in PC space without UMAP distortion (clustering + `-1` halo stripping). |
 | **`Alt + S`** | **Time-Drift & Epoch Splitter** | `epoch_window`, `time_cut`, or joint `time_feature_cluster` (`GaussianMixture` / `KMeans`) for electrode drift & artifact epochs. |
-| **`Alt + P`** | **Pairwise Merge Inspector** | Template cosine/L1 similarity, vectorized CCG refractory dip ratio, burst asymmetry, temporal drift overlap, and one-click `Merge`. |
-| **`Alt + J`** | **Official QC Suite Inspector** | On-demand official `spikeinterface.curation.bombcell_label_units`, IBL & Allen OpenScope `threshold_metrics_label_units`, and CellExplorer classification (`Narrow Interneuron` / `Wide Interneuron` / `Pyramidal Cell`) with batch `Move` & `.tsv` export. |
+| **`Alt + P`** | **Pairwise Merge Inspector** | Template cosine/L1 similarity, official `phylib.stats.ccg.correlograms`, SpikeInterface `auto_merge` Q-score gain $Q = f(1 - 2.5C)$, Wasserstein presence distance, and one-click `Merge`. |
+| **`Alt + J`** | **Official QC Suite Inspector** | On-demand official `spikeinterface.metrics.template.metrics` (10x upsampled) + `bombcell_label_units`, exact IBL `brainbox` dual-condition (`noise_cutoff <= 5` or `ratio <= 0.1`), Allen OpenScope `threshold_metrics_label_units`, and CellExplorer (`fit_ACG.m` triple-exponential fit) with batch `Move` & `.tsv` export. |
 | **`Ctrl + Shift + C`** | **ClusterView Column Manager** | `InVivoPhyUXGuardPlugin`: restores visible `group` column, adds `Minimal` / `Standard` / `All` column presets (`~/.phy/invivo_column_prefs.json`), guards `AmplitudeView` against `KeyError` after split/merge/undo, and unlocks `panzoom` Y-bounds `(-2, -1e4, +2, +1e4)`. |
 
 ### 9.2 Pluggable Custom Export Plugin & CLI (`InVivoCustomExportPlugin`, `Ctrl + Shift + E`)

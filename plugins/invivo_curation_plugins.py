@@ -114,6 +114,9 @@ LOF_SPECS: tuple[ParamSpec, ...] = (
 DUP_SYNC_PEEL_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("peel_duplicates", "剥离重复检测脉冲 (peel_duplicates)", "bool", True),
     ParamSpec("dup_ms", "重复窗口 (dup_ms)", "float", 0.30, 0.05, 2.0, 0.05, 2),
+    ParamSpec("dup_method", "重复剥离策略 (dup_method)", "choice", "closest_centroid",
+              choices=("closest_centroid", "si_keep_first", "si_keep_last"),
+              tooltip="closest_centroid: 保留距特征中心最近; si_keep_first/last: 调用官方 spikeinterface.curation.find_duplicated_spikes"),
     ParamSpec("peel_sync", "剥离跨通道同步伪影 (peel_sync)", "bool", True),
     ParamSpec("sync_ms", "同步窗口 (sync_ms)", "float", 0.50, 0.1, 5.0, 0.1, 2),
     ParamSpec("min_sync_shanks", "最少同步Shank数 (min_sync_shanks)", "int", 3, 2, 64, 1),
@@ -475,13 +478,14 @@ def _peel_duplicate_and_sync_artifacts(
     all_spike_shanks: np.ndarray | None = None,
     sr: float = 20000.0,
     dup_ms: float = 0.30,
+    dup_method: str = "closest_centroid",
     peel_duplicates: bool = True,
     peel_sync: bool = True,
     sync_ms: float = 0.50,
     min_sync_shanks: int = 3,
     centroid_method: str = "median",
 ) -> np.ndarray:
-    """Peel sub-0.3 ms duplicate detections and global cross-shank synchronous movement/EMG artifacts."""
+    """Peel sub-0.3 ms duplicate detections (optionally via official SpikeInterface) and cross-shank sync artifacts."""
     n = int(len(spike_samples))
     labels = np.zeros(n, dtype=np.int32)
     if n < 2 or sr <= 0.0:
@@ -491,31 +495,60 @@ def _peel_duplicate_and_sync_artifacts(
     samples = np.asarray(spike_samples, dtype=np.int64).ravel()
 
     if peel_duplicates:
-        X = _sanitize_feature_matrix(features) if features is not None else None
-        if X is None:
-            dists = np.zeros(n, dtype=np.float64)
-        else:
-            center = np.mean(X, axis=0) if centroid_method == "mean" else np.median(X, axis=0)
-            dists = np.linalg.norm(X - center[None, :], axis=1)
-
         order = np.argsort(samples, kind="mergesort")
         s_ord = samples[order]
-        d_ord = dists[order]
         dup_win = max(1, int(round(float(dup_ms) / 1000.0 * float(sr))))
-        p_ord = np.zeros(n, dtype=bool)
-        for i in range(n - 1):
-            if p_ord[i]:
-                continue
-            j = i + 1
-            while j < n and (s_ord[j] - s_ord[i]) <= dup_win:
-                if not p_ord[j]:
-                    if d_ord[j] >= d_ord[i]:
-                        p_ord[j] = True
-                    else:
-                        p_ord[i] = True
-                        break
-                j += 1
-        peeled[order[p_ord]] = True
+        dm = str(dup_method).lower()
+
+        if dm in ("si_keep_first", "si_keep_last"):
+            si_method = "keep_first_iterative" if dm == "si_keep_first" else "keep_last_iterative"
+            try:
+                from spikeinterface.curation import find_duplicated_spikes
+
+                dup_idx_ord = find_duplicated_spikes(s_ord, censored_period=dup_win, method=si_method)
+                peeled[order[np.asarray(dup_idx_ord, dtype=np.int64)]] = True
+            except Exception:
+                p_ord = np.zeros(n, dtype=bool)
+                if dm == "si_keep_first":
+                    for i in range(n - 1):
+                        if p_ord[i]:
+                            continue
+                        j = i + 1
+                        while j < n and (s_ord[j] - s_ord[i]) <= dup_win:
+                            p_ord[j] = True
+                            j += 1
+                else:
+                    for i in range(n - 1, 0, -1):
+                        if p_ord[i]:
+                            continue
+                        j = i - 1
+                        while j >= 0 and (s_ord[i] - s_ord[j]) <= dup_win:
+                            p_ord[j] = True
+                            j -= 1
+                peeled[order[p_ord]] = True
+        else:
+            X = _sanitize_feature_matrix(features) if features is not None else None
+            if X is None:
+                dists = np.zeros(n, dtype=np.float64)
+            else:
+                center = np.mean(X, axis=0) if centroid_method == "mean" else np.median(X, axis=0)
+                dists = np.linalg.norm(X - center[None, :], axis=1)
+
+            d_ord = dists[order]
+            p_ord = np.zeros(n, dtype=bool)
+            for i in range(n - 1):
+                if p_ord[i]:
+                    continue
+                j = i + 1
+                while j < n and (s_ord[j] - s_ord[i]) <= dup_win:
+                    if not p_ord[j]:
+                        if d_ord[j] >= d_ord[i]:
+                            p_ord[j] = True
+                        else:
+                            p_ord[i] = True
+                            break
+                    j += 1
+            peeled[order[p_ord]] = True
 
     if peel_sync and all_spike_samples is not None and all_spike_shanks is not None and len(all_spike_samples) == len(all_spike_shanks):
         g_samples = np.asarray(all_spike_samples, dtype=np.int64).ravel()
@@ -685,43 +718,68 @@ def _split_time_drift_or_epoch(
     return _remap_contiguous_labels(raw)
 
 
-def _compute_pairwise_ccg_counts(
-    t_a_ms: np.ndarray,
-    t_b_ms: np.ndarray,
+def _compute_ccg_official(
+    t_a_samples: np.ndarray,
+    t_b_samples: np.ndarray,
+    sr: float,
     window_ms: float = 50.0,
     bin_ms: float = 1.0,
     same_cluster: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fast vectorized cross-correlogram (or auto-correlogram when `same_cluster=True`)."""
+    """Compute exact CCG/ACG using official `phylib.stats.ccg.correlograms` (zero truncation)."""
+    bin_s = float(bin_ms) / 1000.0
+    win_s = 2.0 * float(window_ms) / 1000.0
     half_bins = max(1, int(round(float(window_ms) / float(bin_ms))))
-    edges = np.linspace(-half_bins * bin_ms, half_bins * bin_ms, 2 * half_bins + 1)
-    counts = np.zeros(2 * half_bins, dtype=np.int64)
-    if len(t_a_ms) == 0 or len(t_b_ms) == 0:
+    edges = np.linspace(-half_bins * float(bin_ms), half_bins * float(bin_ms), 2 * half_bins + 1)
+    ta_s = np.asarray(t_a_samples, dtype=np.float64).ravel() / float(sr)
+    tb_s = np.asarray(t_b_samples, dtype=np.float64).ravel() / float(sr)
+    if len(ta_s) == 0 or len(tb_s) == 0 or sr <= 0.0:
+        return np.zeros(2 * half_bins, dtype=np.int64), edges
+
+    try:
+        from phylib.stats.ccg import correlograms
+
+        if same_cluster:
+            st = np.sort(ta_s)
+            sc = np.zeros(len(st), dtype=np.int32)
+            ccg_mat = correlograms(st, sc, cluster_ids=np.array([0], dtype=np.int32), sample_rate=float(sr),
+                                  bin_size=bin_s, window_size=win_s, symmetrize=True)
+            raw_sym = np.asarray(ccg_mat[0, 0], dtype=np.int64)
+            # Exclude zero-lag self-pairs (center bin of odd-length phylib array)
+            mid = len(raw_sym) // 2
+            raw_sym[mid] = max(0, int(raw_sym[mid]) - len(st))
+        else:
+            st = np.concatenate([ta_s, tb_s])
+            sc = np.concatenate([np.zeros(len(ta_s), dtype=np.int32), np.ones(len(tb_s), dtype=np.int32)])
+            order = np.argsort(st, kind="mergesort")
+            st = st[order]
+            sc = sc[order]
+            ccg_mat = correlograms(st, sc, cluster_ids=np.array([0, 1], dtype=np.int32), sample_rate=float(sr),
+                                  bin_size=bin_s, window_size=win_s, symmetrize=True)
+            raw_sym = np.asarray(ccg_mat[0, 1], dtype=np.int64)
+
+        edges_phylib = np.linspace(-len(raw_sym) * 0.5 * float(bin_ms), len(raw_sym) * 0.5 * float(bin_ms), len(raw_sym) + 1)
+        return raw_sym, edges_phylib
+    except Exception:
+        # Pure-NumPy fallback only when `phylib` is absent (minimal CI)
+        ta = np.sort(ta_s * 1000.0)
+        tb = np.sort(tb_s * 1000.0)
+        w = float(half_bins * bin_ms)
+        lefts = np.searchsorted(tb, ta - w, side="left")
+        rights = np.searchsorted(tb, ta + w, side="right")
+        diffs_list: list[np.ndarray] = []
+        for i in range(len(ta)):
+            lo, hi = int(lefts[i]), int(rights[i])
+            if hi > lo:
+                d = tb[lo:hi] - ta[i]
+                if same_cluster:
+                    d = d[d != 0.0]
+                if len(d):
+                    diffs_list.append(d)
+        counts = np.zeros(2 * half_bins, dtype=np.int64)
+        if diffs_list:
+            counts, _ = np.histogram(np.concatenate(diffs_list), bins=edges)
         return counts, edges
-
-    ta = np.sort(np.asarray(t_a_ms, dtype=np.float64))
-    tb = np.sort(np.asarray(t_b_ms, dtype=np.float64))
-    if len(ta) > 25000:
-        ta = ta[(np.arange(25000) * len(ta)) // 25000]
-    if len(tb) > 25000:
-        tb = tb[(np.arange(25000) * len(tb)) // 25000]
-
-    w = float(half_bins * bin_ms)
-    lefts = np.searchsorted(tb, ta - w, side="left")
-    rights = np.searchsorted(tb, ta + w, side="right")
-    diffs_list: list[np.ndarray] = []
-    for i in range(len(ta)):
-        lo, hi = int(lefts[i]), int(rights[i])
-        if hi > lo:
-            d = tb[lo:hi] - ta[i]
-            if same_cluster:
-                d = d[d != 0.0]
-            if len(d):
-                diffs_list.append(d)
-    if diffs_list:
-        all_d = np.concatenate(diffs_list)
-        counts, _ = np.histogram(all_d, bins=edges)
-    return counts, edges
 
 
 def _compute_merge_diagnostics(
@@ -731,7 +789,7 @@ def _compute_merge_diagnostics(
     ccg_window_ms: float = 50.0,
     ccg_bin_ms: float = 1.0,
 ) -> dict[str, Any]:
-    """Quantify template similarity, CCG refractory dip, drift complementarity, and merge safety."""
+    """Quantify template similarity, official phylib CCG dip, SpikeInterface Q-score gain, & presence distance."""
     cids = _normalize_cluster_ids(cluster_ids)
     if len(cids) < 2:
         raise ValueError("Select at least 2 clusters for merge diagnostics.")
@@ -742,10 +800,13 @@ def _compute_merge_diagnostics(
     if spike_samples_all is None:
         raise ValueError("Controller model has no spike_samples.")
 
+    duration_s = float(getattr(model, "duration", 0.0) or 0.0)
     per_cluster_samples: dict[int, np.ndarray] = {}
     per_cluster_wf: dict[int, np.ndarray | None] = {}
     indiv_isi: dict[int, float] = {}
-    t_max_s = 1.0
+    indiv_rp_contam: dict[int, float] = {}
+    indiv_fr: dict[int, float] = {}
+    t_max_s = max(duration_s, 1.0)
 
     for cid in cids:
         sids = _get_live_spike_ids(controller, [cid])
@@ -765,16 +826,47 @@ def _compute_merge_diagnostics(
                 wf_flat = None
         per_cluster_wf[cid] = wf_flat
 
-    # Pairwise comparisons against primary (first/largest) cluster
+    total_samples = max(1, int(round(t_max_s * sr)))
+    t_r_s = float(refr_ms) / 1000.0
+    t_c_s = 0.0002
+
+    def _rp_contam_val(smp_arr: np.ndarray) -> float:
+        n_sp = int(len(smp_arr))
+        if n_sp < 2:
+            return 0.0
+        n_v = int(np.sum((np.diff(smp_arr) / sr) < t_r_s))
+        try:
+            from spikeinterface.metrics.quality.misc_metrics import _compute_rp_contamination_one_unit
+
+            c_val = float(_compute_rp_contamination_one_unit(n_v, n_sp, total_samples, int(round(t_c_s * sr)), int(round(t_r_s * sr))))
+            return c_val if np.isfinite(c_val) else 0.0
+        except Exception:
+            viol_t = 2.0 * n_sp * max(t_r_s - t_c_s, 1e-6)
+            return min(1.0, float((n_v / max(viol_t, 1e-12)) / max(n_sp / t_max_s, 1e-12)))
+
+    for cid in cids:
+        smp = per_cluster_samples[cid]
+        indiv_fr[cid] = float(len(smp) / t_max_s)
+        indiv_rp_contam[cid] = _rp_contam_val(smp)
+
+    # Pairwise comparisons using official phylib CCG, SI auto_merge Q = f(1 - k*C), and Wasserstein presence distance
+    k_q = 1.0 + 1.5  # Official SpikeInterface auto_merge default (firing_contamination_balance=1.5)
     primary = max(cids, key=lambda c: len(per_cluster_samples[c]))
     pair_rows: list[dict[str, Any]] = []
-    edges_t = np.linspace(0.0, max(t_max_s, 1.0), 101)
+    edges_t = np.linspace(0.0, t_max_s, max(10, min(200, int(round(t_max_s / 2.0)) + 1)))
+    t_centers = 0.5 * (edges_t[:-1] + edges_t[1:])
+
+    try:
+        from scipy.stats import wasserstein_distance
+    except Exception:
+        wasserstein_distance = None
 
     for i, ca in enumerate(cids):
         for cb in cids[i + 1 :]:
-            ta_ms = per_cluster_samples[ca] / sr * 1000.0
-            tb_ms = per_cluster_samples[cb] / sr * 1000.0
-            ccg, edges = _compute_pairwise_ccg_counts(ta_ms, tb_ms, window_ms=ccg_window_ms, bin_ms=ccg_bin_ms)
+            ccg, edges = _compute_ccg_official(
+                per_cluster_samples[ca], per_cluster_samples[cb], sr=sr,
+                window_ms=ccg_window_ms, bin_ms=ccg_bin_ms, same_cluster=False,
+            )
             centers = 0.5 * (edges[:-1] + edges[1:])
             refr_mask = np.abs(centers) <= float(refr_ms)
             base_mask = (np.abs(centers) >= 20.0) & (np.abs(centers) <= float(ccg_window_ms))
@@ -798,9 +890,19 @@ def _compute_merge_diagnostics(
             hb, _ = np.histogram(per_cluster_samples[cb] / sr, bins=edges_t)
             ha_f, hb_f = ha.astype(np.float64), hb.astype(np.float64)
             t_overlap = round(float(np.dot(ha_f, hb_f) / max(np.linalg.norm(ha_f) * np.linalg.norm(hb_f), 1e-12)), 3)
+            if wasserstein_distance is not None and np.sum(ha_f) > 0 and np.sum(hb_f) > 0:
+                pres_dist = round(float(wasserstein_distance(t_centers, t_centers, ha_f, hb_f)), 2)
+            else:
+                pres_dist = float("nan")
 
             comb = np.sort(np.concatenate([per_cluster_samples[ca], per_cluster_samples[cb]]))
             comb_isi = _compute_isi_viol(comb, sr=sr, refr_ms=refr_ms) if len(comb) >= 2 else 0.0
+            comb_rp = round(_rp_contam_val(comb), 4)
+            q_a = indiv_fr[ca] * (1.0 - k_q * indiv_rp_contam[ca])
+            q_b = indiv_fr[cb] * (1.0 - k_q * indiv_rp_contam[cb])
+            q_new = (len(comb) / t_max_s) * (1.0 - k_q * comb_rp)
+            q_gain = round(float(q_new - max(q_a, q_b)), 3)
+
             pair_rows.append(
                 {
                     "pair": f"{ca} + {cb}",
@@ -811,47 +913,158 @@ def _compute_merge_diagnostics(
                     "ccg_dip_ratio": dip_ratio,
                     "burst_asym": burst_asym,
                     "time_overlap": t_overlap,
+                    "presence_dist_s": pres_dist,
+                    "q_gain": q_gain,
+                    "merged_rp_contam": comb_rp,
                     "merged_isi_viol": comb_isi,
                 }
             )
 
     all_comb = np.sort(np.concatenate([per_cluster_samples[c] for c in cids]))
     merged_isi = _compute_isi_viol(all_comb, sr=sr, refr_ms=refr_ms) if len(all_comb) >= 2 else 0.0
+    merged_rp = round(_rp_contam_val(all_comb), 4)
+    q_gain_all = round(float((len(all_comb) / t_max_s) * (1.0 - k_q * merged_rp) - max(indiv_fr[c] * (1.0 - k_q * indiv_rp_contam[c]) for c in cids)), 3)
     max_indiv = max(indiv_isi.values()) if indiv_isi else 0.0
     mean_dip = float(np.mean([r["ccg_dip_ratio"] for r in pair_rows]))
     min_cos = float(np.nanmin([r["cos_sim"] for r in pair_rows])) if any(np.isfinite(r["cos_sim"]) for r in pair_rows) else float("nan")
     min_overlap = float(np.min([r["time_overlap"] for r in pair_rows]))
 
-    if merged_isi <= max(0.015, max_indiv * 1.25) and mean_dip < 0.45 and (not np.isfinite(min_cos) or min_cos >= 0.85):
-        verdict = "Strong Merge Candidate (模板高相似 + CCG 明显不应期凹陷)"
+    if q_gain_all > 0 and merged_isi <= max(0.015, max_indiv * 1.25) and mean_dip < 0.45 and (not np.isfinite(min_cos) or min_cos >= 0.85):
+        verdict = "Strong Merge Candidate (Q_gain > 0 + 模板高相似 + phylib CCG 不应期凹陷)"
     elif merged_isi <= 0.03 and (min_overlap < 0.4 or any(abs(r["burst_asym"]) > 0.35 for r in pair_rows)):
         verdict = "Possible Drift / Burst Split (可能为电极漂移接力或 Burst 衰减分裂，建议复核波形)"
     else:
-        verdict = "Do Not Merge (合并后不应期污染升高或模板/CCG 缺乏同一神经元证据)"
+        verdict = "Do Not Merge (Q_gain <= 0 或合并后污染升高/缺乏同一神经元证据)"
 
     return {
         "cluster_ids": cids,
         "primary": primary,
         "individual_isi_viol": indiv_isi,
         "merged_isi_viol": merged_isi,
+        "merged_rp_contam": merged_rp,
+        "q_gain": q_gain_all,
         "merged_spikes": int(len(all_comb)),
         "pairs": pair_rows,
         "verdict": verdict,
     }
 
 
-def _compute_acg_tau_rise_ms(spike_samples: np.ndarray, sr: float) -> float:
-    """Estimate ACG rise time constant (ms) in 0..50 ms (CellExplorer wide-vs-narrow metric)."""
-    if len(spike_samples) < 20 or sr <= 0.0:
-        return 0.0
-    t_ms = np.sort(np.asarray(spike_samples, dtype=np.float64)) / sr * 1000.0
-    counts, edges = _compute_pairwise_ccg_counts(t_ms, t_ms, window_ms=50.0, bin_ms=1.0, same_cluster=True)
-    half = len(counts) // 2
-    pos = counts[half:].astype(np.float64)
-    if len(pos) < 5 or np.max(pos) <= 0:
-        return 0.0
-    peak_idx = int(np.argmax(pos))
-    return round(float((peak_idx + 0.5) * 1.0), 3)
+def _compute_official_template_metrics_for_cluster(
+    wf_2d: np.ndarray,
+    sr: float,
+    channel_locations: np.ndarray | None = None,
+    upsampling_factor: int = 10,
+) -> dict[str, float]:
+    """Compute official SpikeInterface `template.metrics` (10x upsampled, Bombcell-compatible)."""
+    out: dict[str, float] = {}
+    if wf_2d.ndim != 2 or wf_2d.shape[0] < 5 or wf_2d.shape[1] == 0 or sr <= 0.0:
+        return out
+
+    wfs = np.nan_to_num(np.asarray(wf_2d, dtype=np.float64), nan=0.0)
+    ptps = np.ptp(wfs, axis=0)
+    if float(np.max(ptps)) <= 1e-12:
+        return {
+            "num_positive_peaks": 0,
+            "num_negative_peaks": 0,
+            "peak_to_trough_duration": float("nan"),
+            "waveform_baseline_flatness": float("nan"),
+            "peak_after_to_trough_ratio": float("nan"),
+        }
+
+    main_ch = int(np.argmax(ptps))
+    main_wf = wfs[:, main_ch]
+
+    try:
+        from scipy.signal import resample_poly
+        from spikeinterface.metrics.template.metrics import (
+            get_exp_decay,
+            get_number_of_peaks,
+            get_peak_to_trough_duration,
+            get_trough_and_peak_idx,
+            get_waveform_baseline_flatness,
+            get_waveform_ratios,
+            get_waveform_widths,
+        )
+
+        up = max(1, int(upsampling_factor))
+        wf_up = resample_poly(main_wf, up=up, down=1) if up > 1 else main_wf
+        sr_up = float(sr) * up
+
+        peaks_info = get_trough_and_peak_idx(
+            wf_up,
+            sr_up,
+            min_thresh_detect_peaks_troughs=0.3,
+            edge_exclusion_ms=0.09,
+            min_peak_trough_distance_ratio=0.2,
+            min_extremum_distance_samples=3,
+        )
+        n_pos, n_neg = get_number_of_peaks(peaks_info)
+        p2t_s = float(get_peak_to_trough_duration(peaks_info, sr_up))
+        ratios = get_waveform_ratios(wf_up, peaks_info)
+        widths = get_waveform_widths(peaks_info, sr_up)
+        flatness = float(get_waveform_baseline_flatness(wf_up, sr_up, baseline_window_ms=(0.0, 0.5)))
+
+        out["num_positive_peaks"] = int(n_pos)
+        out["num_negative_peaks"] = int(n_neg)
+        out["peak_to_trough_duration"] = p2t_s
+        out["waveform_baseline_flatness"] = flatness
+        out.update({k: float(v) for k, v in ratios.items()})
+        out.update({k: float(v) for k, v in widths.items()})
+
+        if channel_locations is not None and channel_locations.shape[0] == wfs.shape[1] and wfs.shape[1] >= 8:
+            try:
+                ed = float(
+                    get_exp_decay(
+                        wfs,
+                        np.asarray(channel_locations[:, :2], dtype=np.float64),
+                        sampling_frequency=float(sr),
+                        peak_function="ptp",
+                        min_r2=0.5,
+                        linear_fit=False,
+                    )
+                )
+                out["exp_decay"] = ed
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.debug(f"Official template.metrics skipped: {exc}")
+    return out
+
+
+def _fit_cellexplorer_acg_triple_exp(spike_samples: np.ndarray, sr: float) -> tuple[float, float]:
+    """Exact CellExplorer `fit_ACG.m` (Petersen et al., Neuron 2021) triple-exponential fit on 0.5 ms ACG."""
+    n_spk = int(len(spike_samples))
+    if n_spk < 30 or sr <= 0.0:
+        return float("nan"), float("nan")
+
+    counts, edges = _compute_ccg_official(spike_samples, spike_samples, sr=sr, window_ms=50.0, bin_ms=0.5, same_cluster=True)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    pos_mask = centers > 0.0
+    x = centers[pos_mask]
+    bin_s = 0.0005
+    y = counts[pos_mask].astype(np.float64) / max(n_spk * bin_s, 1e-12)
+    if len(x) < 10 or float(np.max(y)) <= 0.0:
+        return float("nan"), float("nan")
+
+    def _triple_exp(t, a, b, c, d, e, f, g, h):
+        return np.maximum(c * (np.exp(-(t - f) / a) - d * np.exp(-(t - f) / b)) + h * np.exp(-(t - f) / g) + e, 0.0)
+
+    try:
+        from scipy.optimize import curve_fit
+
+        y_max = max(float(np.max(y)), 1.0)
+        y_tail = float(np.mean(y[-10:])) if len(y) >= 10 else float(np.mean(y))
+        p0 = [20.0, 2.0, y_max, 0.8, y_tail, 1.0, 4.0, y_max * 0.2]
+        lb = [1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0]
+        ub = [500.0, 100.0, y_max * 20.0 + 10.0, 10.0, y_max * 5.0 + 10.0, 20.0, 50.0, y_max * 20.0 + 10.0]
+        popt, _ = curve_fit(_triple_exp, x, y, p0=p0, bounds=(lb, ub), maxfev=5000)
+        y_hat = _triple_exp(x, *popt)
+        ss_res = float(np.sum((y - y_hat) ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+        return round(float(popt[1]), 3), round(float(r2), 4)
+    except Exception:
+        return float("nan"), float("nan")
 
 
 def _compute_official_qc_table(
@@ -958,10 +1171,11 @@ def _compute_official_qc_table(
             except Exception:
                 sliding_rp = float("nan")
 
-        # Amplitude median, cutoff & IBL noise cutoff
+        # Amplitude median, cutoff & IBL noise cutoff (both cutoff & ratio!)
         amp_med = float("nan")
         amp_cut = float("nan")
         noise_cut = float("nan")
+        noise_cut_ratio = float("nan")
         if amps_all is not None and n_spk > 0 and len(amps_all) > int(np.max(sids)):
             ua = np.asarray(amps_all[sids], dtype=np.float64)
             ua = ua[np.isfinite(ua)]
@@ -974,26 +1188,35 @@ def _compute_official_qc_table(
                         amp_cut = float("nan")
                 if si_misc is not None and hasattr(si_misc, "_noise_cutoff") and len(ua) >= 50:
                     try:
-                        nc_val, _ = si_misc._noise_cutoff(ua, n_bins=min(100, max(10, len(ua) // 5)))
+                        nc_val, nc_ratio = si_misc._noise_cutoff(ua, n_bins=min(100, max(10, len(ua) // 5)))
                         noise_cut = float(nc_val)
+                        noise_cut_ratio = float(nc_ratio)
                     except Exception:
                         noise_cut = float("nan")
+                        noise_cut_ratio = float("nan")
 
-        # Live waveform & burst metrics
+        # Live official SpikeInterface template.metrics (10x upsampled) for full Bombcell + t2p
+        tm_dict: dict[str, float] = {}
         t2p = 0.0
         if hasattr(controller, "_get_mean_waveforms"):
             try:
                 mw = controller._get_mean_waveforms(cid)
                 data = getattr(mw, "data", None) if mw is not None else None
                 if data is not None and data.ndim == 3 and data.shape[0] > 0 and data.shape[1] >= 3 and data.shape[2] > 0:
-                    wfs = np.nan_to_num(data[0], nan=0.0)
-                    best_ch = int(np.argmax(np.ptp(wfs, axis=0)))
-                    t2p = _compute_t2p_ms(wfs[:, best_ch], sr=sr)
+                    wf_2d = np.nan_to_num(np.asarray(data[0], dtype=np.float64), nan=0.0)
+                    ch_locs = getattr(model, "channel_positions", None)
+                    tm_dict = _compute_official_template_metrics_for_cluster(wf_2d, sr=sr, channel_locations=ch_locs, upsampling_factor=10)
+                    p2t_s = tm_dict.get("peak_to_trough_duration", float("nan"))
+                    if isinstance(p2t_s, float) and np.isfinite(p2t_s) and p2t_s > 0.0:
+                        t2p = round(p2t_s * 1000.0, 3)
+                    else:
+                        best_ch = int(np.argmax(np.ptp(wf_2d, axis=0)))
+                        t2p = _compute_t2p_ms(wf_2d[:, best_ch], sr=sr)
             except Exception:
                 t2p = 0.0
 
         burst_idx = _compute_burst_index(smp, sr=sr) if n_spk >= 10 else 0.0
-        tau_rise = _compute_acg_tau_rise_ms(smp, sr=sr) if n_spk >= 20 else 0.0
+        tau_rise, acg_r2 = _fit_cellexplorer_acg_triple_exp(smp, sr=sr)
 
         row: dict[str, Any] = {
             "cluster_id": cid,
@@ -1008,11 +1231,16 @@ def _compute_official_qc_table(
             "amplitude_median": round(amp_med, 3) if np.isfinite(amp_med) else float("nan"),
             "amplitude_cutoff": round(amp_cut, 4) if np.isfinite(amp_cut) else float("nan"),
             "noise_cutoff": round(noise_cut, 3) if np.isfinite(noise_cut) else float("nan"),
+            "noise_cutoff_ratio": round(noise_cut_ratio, 4) if np.isfinite(noise_cut_ratio) else float("nan"),
             "t2p_ms": t2p,
             "peak_to_trough_duration": round(t2p / 1000.0, 6) if t2p > 0 else float("nan"),
             "burst_idx": burst_idx,
             "acg_tau_rise_ms": tau_rise,
+            "acg_fit_r2": acg_r2,
         }
+        for k_tm, v_tm in tm_dict.items():
+            if k_tm not in row or (isinstance(row[k_tm], float) and not np.isfinite(row[k_tm])):
+                row[k_tm] = v_tm
         # Merge any pre-computed disk/supervisor metrics (e.g., snr, isolation_distance, l_ratio, drift_ptp)
         for mf in meta_fields:
             if mf not in row or (isinstance(row[mf], float) and not np.isfinite(row[mf])):
@@ -1024,8 +1252,11 @@ def _compute_official_qc_table(
     df = pd.DataFrame(rows).set_index("cluster_id")
     numeric_cols = [
         "num_spikes", "firing_rate", "presence_ratio", "isi_violations_ratio", "rp_contamination",
-        "sliding_rp_violation", "amplitude_median", "amplitude_cutoff", "noise_cutoff",
-        "peak_to_trough_duration", "snr", "isolation_distance", "l_ratio", "drift_ptp",
+        "sliding_rp_violation", "amplitude_median", "amplitude_cutoff", "noise_cutoff", "noise_cutoff_ratio",
+        "peak_to_trough_duration", "snr", "isolation_distance", "l_ratio", "drift_ptp", "exp_decay",
+        "num_positive_peaks", "num_negative_peaks", "waveform_baseline_flatness",
+        "peak_after_to_trough_ratio", "peak_before_to_trough_ratio", "peak_before_to_peak_after_ratio",
+        "main_peak_to_trough_ratio", "peak_before_width", "trough_width", "peak_after_width",
     ]
     for col in numeric_cols:
         if col in df.columns:
@@ -1036,12 +1267,13 @@ def _compute_official_qc_table(
     # -------------------------------------------------------------------------
     bc_labels = pd.Series("unknown", index=df.index, dtype=object)
     bc_active: dict[str, Any] = {}
+    bc_active_names: list[str] = []
+    bc_skipped_names: list[str] = []
     if si_cur is not None and hasattr(si_cur, "bombcell_label_units"):
         th = si_cur.bombcell_get_default_thresholds()
         if not df["sliding_rp_violation"].notna().any():
             th["mua"].pop("sliding_rp_violation", None)
             th["mua"]["rp_contamination"] = {"greater": None, "less": 0.1}
-        # If amplitude_median is unitless template scaling (<10), avoid uV-only 30 uV false fail
         med_amp_all = float(df["amplitude_median"].abs().median()) if df["amplitude_median"].notna().any() else 0.0
         if med_amp_all < 10.0:
             th["mua"].pop("amplitude_median", None)
@@ -1050,34 +1282,52 @@ def _compute_official_qc_table(
             for k in list(sec_d.keys()):
                 if k not in df.columns or not df[k].notna().any():
                     sec_d.pop(k, None)
+                    bc_skipped_names.append(f"{sec}.{k}")
+                else:
+                    bc_active_names.append(f"{sec}.{k}")
         bc_active = th
         bc_res = si_cur.bombcell_label_units(external_metrics=df, thresholds=th)
         bc_col = "bombcell_label" if "bombcell_label" in bc_res.columns else ("label" if "label" in bc_res.columns else bc_res.columns[0])
         bc_labels = bc_res[bc_col]
 
     # -------------------------------------------------------------------------
-    # Official Standard 2: IBL (`threshold_metrics_label_units`)
+    # Official Standard 2: IBL (`brainbox` dual-condition noise_cutoff + slidingRP + amp)
     # -------------------------------------------------------------------------
-    ibl_th: dict[str, dict[str, Any]] = {
-        "presence_ratio": {"greater": 0.5, "less": None},
-    }
-    if df["sliding_rp_violation"].notna().any():
-        ibl_th["sliding_rp_violation"] = {"greater": None, "less": 0.1}
-    elif df["rp_contamination"].notna().any():
-        ibl_th["rp_contamination"] = {"greater": None, "less": 0.1}
-    if df["noise_cutoff"].notna().any():
-        ibl_th["noise_cutoff"] = {"greater": None, "less": 5.0}
-    elif df["amplitude_cutoff"].notna().any():
-        ibl_th["amplitude_cutoff"] = {"greater": None, "less": 0.1}
-    if df["amplitude_median"].notna().any() and float(df["amplitude_median"].abs().median()) >= 10.0:
-        ibl_th["amplitude_median"] = {"greater": 50.0, "less": None, "abs": True}
+    ibl_rules: list[str] = []
+    use_sliding_ibl = bool(df["sliding_rp_violation"].notna().any())
+    use_rp_ibl = (not use_sliding_ibl) and bool(df["rp_contamination"].notna().any())
+    use_nc_ibl = bool(df["noise_cutoff"].notna().any())
+    use_amp_ibl = bool(df["amplitude_median"].notna().any() and float(df["amplitude_median"].abs().median()) >= 10.0)
+    if use_sliding_ibl:
+        ibl_rules.append("sliding_rp_violation <= 0.1")
+    elif use_rp_ibl:
+        ibl_rules.append("rp_contamination <= 0.1 (fallback)")
+    if use_nc_ibl:
+        ibl_rules.append("(noise_cutoff <= 5.0 OR noise_cutoff_ratio <= 0.1)")
+    if use_amp_ibl:
+        ibl_rules.append("|amplitude_median| >= 50 uV")
 
-    if si_cur is not None and hasattr(si_cur, "threshold_metrics_label_units"):
-        ibl_labels = si_cur.threshold_metrics_label_units(
-            df, ibl_th, pass_label="good", fail_label="mua", nan_policy="ignore"
-        )["label"]
-    else:
-        ibl_labels = pd.Series("good", index=df.index, dtype=object)
+    ibl_vals: list[str] = []
+    for _, r in df.iterrows():
+        ok = True
+        if use_sliding_ibl:
+            v = r["sliding_rp_violation"]
+            ok &= (np.isfinite(v) and v <= 0.1)
+        elif use_rp_ibl:
+            v = r["rp_contamination"]
+            if np.isfinite(v):
+                ok &= (v <= 0.1)
+        if use_nc_ibl:
+            nc_v = r["noise_cutoff"]
+            nc_r = r["noise_cutoff_ratio"]
+            if np.isfinite(nc_v) or np.isfinite(nc_r):
+                ok &= ((np.isfinite(nc_v) and nc_v <= 5.0) or (np.isfinite(nc_r) and nc_r <= 0.1))
+        if use_amp_ibl:
+            av = r["amplitude_median"]
+            if np.isfinite(av):
+                ok &= (abs(av) >= 50.0)
+        ibl_vals.append("good" if ok else "mua")
+    ibl_labels = pd.Series(ibl_vals, index=df.index, dtype=object)
 
     # -------------------------------------------------------------------------
     # Official Standard 3: Allen OpenScope (`threshold_metrics_label_units`)
@@ -1096,15 +1346,16 @@ def _compute_official_qc_table(
         allen_labels = pd.Series("good", index=df.index, dtype=object)
 
     # -------------------------------------------------------------------------
-    # Official Standard 4: CellExplorer (Petersen et al., Neuron 2021)
+    # Standard 4: CellExplorer (`fit_ACG.m` exact triple-exp port, Petersen et al. Neuron 2021)
     # -------------------------------------------------------------------------
     ce_types: list[str] = []
     for _, r in df.iterrows():
         t2p_v = float(r.get("t2p_ms", 0.0) or 0.0)
-        tau_v = float(r.get("acg_tau_rise_ms", 0.0) or 0.0)
+        tau_v = float(r.get("acg_tau_rise_ms", float("nan")))
+        r2_v = float(r.get("acg_fit_r2", float("nan")))
         if 0.0 < t2p_v <= 0.425:
             ce_types.append("Narrow Interneuron")
-        elif t2p_v > 0.425 and tau_v > 6.0:
+        elif t2p_v > 0.425 and np.isfinite(tau_v) and tau_v > 6.0 and (not np.isfinite(r2_v) or r2_v >= 0.4):
             ce_types.append("Wide Interneuron")
         elif t2p_v > 0.425:
             ce_types.append("Pyramidal Cell")
@@ -1115,7 +1366,13 @@ def _compute_official_qc_table(
     df["ibl_label"] = ibl_labels.values
     df["allen_label"] = allen_labels.values
     df["cellexplorer_type"] = ce_types
-    return df, {"bombcell": bc_active, "ibl": ibl_th, "allen": allen_th}
+    return df, {
+        "bombcell": bc_active,
+        "bombcell_active_metrics": bc_active_names,
+        "bombcell_skipped_metrics": bc_skipped_names,
+        "ibl": ibl_rules,
+        "allen": allen_th,
+    }
 
 
 # =============================================================================
@@ -1207,12 +1464,16 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
         f"<b>合并评估结论:</b> {diag['verdict']}<br>"
         f"单簇最高 ISI_viol: <b>{max(diag['individual_isi_viol'].values()):.4f}</b> &nbsp;|&nbsp; "
         f"合并后总脉冲数: <b>{diag['merged_spikes']:,}</b> &nbsp;|&nbsp; "
-        f"合并后预测 ISI_viol: <b>{diag['merged_isi_viol']:.4f}</b>"
+        f"合并后 RP 污染: <b>{diag['merged_rp_contam']:.4f}</b> &nbsp;|&nbsp; "
+        f"SpikeInterface Q_gain: <b>{diag['q_gain']:+.3f}</b>"
     )
     summary_lbl.setWordWrap(True)
     vbox.addWidget(summary_lbl)
 
-    cols = ["pair", "n_a", "n_b", "cos_sim", "l1_sim", "ccg_dip_ratio", "burst_asym", "time_overlap", "merged_isi_viol"]
+    cols = [
+        "pair", "n_a", "n_b", "cos_sim", "l1_sim", "ccg_dip_ratio",
+        "burst_asym", "time_overlap", "presence_dist_s", "q_gain", "merged_rp_contam", "merged_isi_viol",
+    ]
     tbl = QTableWidget(len(diag["pairs"]), len(cols), dlg)
     tbl.setHorizontalHeaderLabels(cols)
     tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -1285,7 +1546,9 @@ def _show_official_qc_dialog(controller: Any, parent_gui: Any) -> None:
     show_cols = [
         "cur_group", "num_spikes", "firing_rate", "presence_ratio",
         "isi_violations_ratio", "rp_contamination", "sliding_rp_violation",
-        "amplitude_median", "amplitude_cutoff", "noise_cutoff", "t2p_ms", "burst_idx",
+        "amplitude_median", "amplitude_cutoff", "noise_cutoff", "noise_cutoff_ratio",
+        "t2p_ms", "num_positive_peaks", "num_negative_peaks", "waveform_baseline_flatness",
+        "burst_idx", "acg_tau_rise_ms", "acg_fit_r2",
         "bombcell_label", "ibl_label", "allen_label", "cellexplorer_type",
     ]
     color_map = {
@@ -1325,9 +1588,11 @@ def _show_official_qc_dialog(controller: Any, parent_gui: Any) -> None:
         tbl.setSortingEnabled(True)
         tbl.resizeColumnsToContents()
         bc_counts = df["bombcell_label"].value_counts().to_dict()
+        skipped_bc = meta.get("bombcell_skipped_metrics", [])
+        skipped_txt = f" | 跳过(缺SNR/PCA/多通道): {len(skipped_bc)} 项" if skipped_bc else " | Bombcell 全指标激活"
         info_lbl.setText(
-            f"已评估 {len(df)} 个簇 | Bombcell 分布: {bc_counts} | "
-            f"IBL 激活指标: {list(meta.get('ibl', {}).keys())} | Allen 激活指标: {list(meta.get('allen', {}).keys())}"
+            f"已评估 {len(df)} 个簇 | Bombcell(SI官方): {bc_counts}{skipped_txt}<br>"
+            f"IBL(brainbox双条件): {meta.get('ibl', [])} | CellExplorer: fit_ACG.m 三指数拟合"
         )
 
     btn_row = QHBoxLayout()
