@@ -6,12 +6,23 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 ## [Unreleased]
 
 ### Added
+- **Official-Native Flagship `.plx` Tetrode Snippet Pipeline Upgrade (`sort_tetrode_snippets_ms5_aligned.py` & Phy `Alt+P`)**:
+  - Added 4 zero-MATLAB official clustering backends (`--cluster-engine`: `isosplit6`, `klustakwik` via `klustakwik.exe`, `hdbscan` via `sklearn.cluster.HDBSCAN`, and `waveclus3_spc` via `cluster_64.exe` + Haar DWT/KS + `find_temp` + `force_membership`), all sharing Stage 1/2 alignment & Scheme 3 drift tracking.
+  - Added Core-Window PCA (`--feature-window-ms "-0.25,0.65"`), dead/flat wire masking in clustering space, extreme amplitude/rail saturation artifact isolation (`--artifact-mad-sigma 12.0` with >=500 µV hippocampal floor, `--artifact-max-uv`), optional Pass 0 cross-tetrode synchronous artifact isolation (`--remove-sync-artifacts`, OFF by default to protect SWR bursts), and bidirectional polarity (`--detect-sign {-1, 0, 1}`).
+  - Added optional official duplicate spike peeling (`--remove-duplicated-spikes` via `spikeinterface.curation.find_duplicated_spikes` routing duplicates to per-tetrode Cluster 0 `noise` with 100% PLX event retention).
+  - Upgraded recordingless `SortingAnalyzer` to inject `noise_levels` & `spike_amplitudes` and compute full official `quality_metrics` (`num_spikes`, `firing_rate`, `presence_ratio`, `snr`, `isi_violation`, `rp_violation`, `sliding_rp_violation`, `amplitude_cutoff`, `amplitude_median`, `noise_cutoff`) + 10x-upsampled single-channel `template_metrics` (with snippet-safe `waveform_baseline_flatness` `baseline_window_ms`).
+  - Added official `auto_merge` (`--auto-merge-mode`: `suggest` [default] / `none` / `temporal_splits` / `similarity_correlograms` / `x_contaminations` / `both`) via `spikeinterface.curation.compute_merge_unit_groups`, exporting `auto_merge_suggestions.tsv` and integrating interactive pair selection & atomic `Ctrl+Z` merging directly into Phy's `Alt+P` Merge Inspector (`plugins/invivo_curation_plugins.py`).
+  - Replaced manual 3-rule QC with official `--curation-method {bombcell, threshold, unitrefine, none}` (`bombcell` default).
 - **Modular Phy 2.1 Curation, Denoising, Official QC & UX Guard Plugins (`plugins/invivo_curation_plugins.py`)**:
   - Added `InVivoCurationPlugin` with 9 zero-conflict shortcuts (`Alt+A` Full-Spike Amplitude Cutoff, `Alt+R` Waveform Match & L2 Residual Stripper, `Alt+I` Isolation Forest, `Alt+L` Local Outlier Factor, `Alt+D` Duplicate & Multi-Shank Sync Artifact Peeler, `Alt+O` Direct `sklearn` HDBSCAN/OPTICS Density Split, `Alt+S` Time-Drift/Epoch Splitter, `Alt+P` Pairwise Merge Readiness Inspector, and `Alt+J` On-Demand Official QC Suite using `spikeinterface.curation.bombcell_label_units`, IBL & Allen OpenScope `threshold_metrics_label_units`, and CellExplorer rules).
   - Added `InVivoPhyUXGuardPlugin`: restores visible `group` column in `ClusterView`, adds `Ctrl+Shift+C` Column Manager (`Minimal`/`Standard`/`All` presets in `~/.phy/invivo_column_prefs.json`), guards `AmplitudeView.plot` against stale `cluster_id` `KeyError` after split/merge/undo, and widens `panzoom` Y-bounds to `(-2, -1e4, +2, +1e4)` while preserving `quantile=0.99`.
   - Added `nf-ephys phy` CLI subcommand (`src/neuroflow_ephys/cli.py`) and Windows `MAX_PATH` (`PHY_DISABLE_CACHE=1`) auto-guard in `scripts/launch_phy.py` (with `--keep-phy-cache` override).
 
 ### Fixed
+- **Legacy Snippet Engine Bug Fixes (`sort_tetrode_snippets_*.py`)**:
+  - Fixed `NameError` in `sort_tetrode_snippets_ms5_aligned.py`, `sort_tetrode_snippets_ms5_scheme1.py`, and `sort_tetrode_snippets.py` where `tetrode_groups`, `layout`, `tetrode_slots`, and `n_channels_eff` were not forwarded to `_execute_*`, and fixed `whitening_eye` shape (`n_channels_eff`) in `ms5_aligned`.
+  - Fixed `properties` key (`channel_properties` -> `properties`) and added NumPy 1.26 `NumpySorting.from_samples_and_labels` compatibility guard in `sort_tetrode_snippets_waveclus3.py`.
+  - Fixed `waveform_baseline_flatness` `baseline_window_ms` on 40 kHz Plexon snippets in `InVivoCurationPlugin` (`Alt+J`).
 - **UMAP + HDBSCAN `scikit-learn >= 1.8` Compatibility (`plugins/invivo_tetrode_plugins.py`)**:
   - Added `_sklearn_force_all_finite_compat()` bridging `force_all_finite` → `ensure_all_finite` for `umap-learn` / `hdbscan`, and switched `_recluster_umap_hdbscan()` to prefer built-in `sklearn.cluster.HDBSCAN` (`n_jobs=1`).
 

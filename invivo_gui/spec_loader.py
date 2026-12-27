@@ -78,7 +78,7 @@ _SCRIPT_CATALOG: tuple[dict[str, Any], ...] = (
         "id": "sort_tetrode_snippets_ms5_aligned",
         "category": "Plexon 片段分选 (Plexon Snippet Sorting)",
         "display_name": "PLX 片段 MS5 漂移对齐分选 (推荐)",
-        "subtitle": "两阶段样条波形对齐 + Scheme 3 漂移追踪 + 12D KNN/MS5 扩展",
+        "subtitle": "4大零MATLAB聚类(Isosplit6/KlustaKwik/HDBSCAN/Wave_clus3) + 核心窗PCA + 伪影隔离 + 官方自动合并与Bombcell QC",
         "script_filename": "sort_tetrode_snippets_ms5_aligned.py",
         "supports_batch": True,
         "batch_input_param": "--data-path",
@@ -301,6 +301,9 @@ def _auto_assign_group(name: str) -> str:
             "tolerance-samples",
             "normalize-wires",
             "t-match",
+            "feature-window",
+            "artifact-",
+            "sync-",
         )
     ):
         return "2. 预处理与波形对齐 / Preprocessing & Alignment"
@@ -338,6 +341,10 @@ def _auto_assign_group(name: str) -> str:
             "mode",
             "overlap-policy",
             "curated-only",
+            "cluster-engine",
+            "kk-",
+            "hdbscan-",
+            "wc-",
         )
     ):
         return "3. 分选与聚类算法 / Sorting & Clustering"
@@ -346,6 +353,11 @@ def _auto_assign_group(name: str) -> str:
         for k in (
             "waveform",
             "qc-",
+            "curation-",
+            "unitrefine-",
+            "auto-merge",
+            "duplicated-spikes",
+            "duplicate-censored",
             "apply-auto-groups",
             "copy-binary",
             "duplicated",
