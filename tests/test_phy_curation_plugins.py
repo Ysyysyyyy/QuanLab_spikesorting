@@ -420,3 +420,31 @@ def test_qt_curation_dialogs_offscreen(monkeypatch):
     ):
         defs = itp.get_default_params(specs)
         assert len(defs) == len(specs)
+
+
+def test_load_auto_merge_suggestions_and_snippet_baseline_window(tmp_path: Path):
+    """Verify Alt+P reads `auto_merge_suggestions.tsv` and 40kHz Plexon snippet flatness is accurate."""
+    phy_dir = tmp_path / "phy_sugg"
+    phy_dir.mkdir()
+    (phy_dir / "auto_merge_suggestions.tsv").write_text(
+        "cluster_a\tcluster_b\ttetrode\tpreset\tcos_sim\ttemplate_diff\tpresence_dist_s\tn_spikes_a\tn_spikes_b\tstatus\n"
+        "0\t1\t1\ttemporal_splits\t0.98\t0.05\t12.0\t200\t210\tsuggested\n"
+        "1\t2\t1\tsimilarity_correlograms\t0.92\t0.11\t5.0\t210\t180\tmerged\n"
+        "0\t99\t1\ttemporal_splits\t0.90\t0.12\t10.0\t200\t150\tsuggested\n",
+        encoding="utf-8",
+    )
+    ctrl = _make_mock_controller()
+    ctrl.model.dir_path = phy_dir
+    rows = icp._load_auto_merge_suggestions(ctrl)
+    assert len(rows) == 1
+    assert rows[0]["cluster_a"] == 0 and rows[0]["cluster_b"] == 1
+
+    # 56-pt 40 kHz Plexon snippet (trough at sample 17 = 0.425 ms) must yield low baseline flatness
+    pytest.importorskip("scipy")
+    pytest.importorskip("spikeinterface")
+    t_ax = np.arange(56, dtype=np.float64)
+    wf_1d = -120.0 * np.exp(-0.5 * ((t_ax - 17.0) / 2.2) ** 2) + 45.0 * np.exp(-0.5 * ((t_ax - 32.0) / 4.5) ** 2)
+    wf_2d = wf_1d[:, None] * np.array([1.0, 0.4, 0.2, 0.1])[None, :]
+    tm = icp._compute_official_template_metrics_for_cluster(wf_2d, sr=40000.0)
+    assert np.isfinite(tm["waveform_baseline_flatness"])
+    assert tm["waveform_baseline_flatness"] < 0.1

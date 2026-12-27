@@ -1002,11 +1002,13 @@ def _compute_official_template_metrics_for_cluster(
         p2t_s = float(get_peak_to_trough_duration(peaks_info, sr_up))
         ratios = get_waveform_ratios(wf_up, peaks_info)
         widths = get_waveform_widths(peaks_info, sr_up)
-        flatness = float(get_waveform_baseline_flatness(wf_up, sr_up, baseline_window_ms=(0.0, 0.5)))
-
         out["num_positive_peaks"] = int(n_pos)
         out["num_negative_peaks"] = int(n_neg)
         out["peak_to_trough_duration"] = p2t_s
+        trough_idx = int(np.argmax(np.abs(wf_up)))
+        trough_ms = float(trough_idx) / float(sr_up) * 1000.0
+        baseline_end_ms = max(0.05, min(0.5, trough_ms - 0.15)) if trough_ms < 0.65 else 0.5
+        flatness = float(get_waveform_baseline_flatness(wf_up, sr_up, baseline_window_ms=(0.0, baseline_end_ms)))
         out["waveform_baseline_flatness"] = flatness
         out.update({k: float(v) for k, v in ratios.items()})
         out.update({k: float(v) for k, v in widths.items()})
@@ -1429,8 +1431,58 @@ def _compute_hidden_set_for_preset(columns: Sequence[str], preset: str) -> set[s
 # =============================================================================
 # Interactive Qt5 Dialogs for Merge Inspector (`Alt+P`) & Official QC (`Alt+J`)
 # =============================================================================
+def _load_auto_merge_suggestions(controller: Any) -> list[dict[str, Any]]:
+    """Load official `auto_merge_suggestions.tsv` (filtered to live unmerged cluster pairs)."""
+    model = getattr(controller, "model", None)
+    dir_path = getattr(model, "dir_path", None)
+    if not dir_path:
+        return []
+    tsv_path = Path(dir_path) / "auto_merge_suggestions.tsv"
+    if not tsv_path.is_file():
+        return []
+    live_ids = {
+        int(c)
+        for c in getattr(getattr(getattr(controller, "supervisor", None), "clustering", None), "cluster_ids", ())
+    }
+    rows: list[dict[str, Any]] = []
+    try:
+        import csv as _csv
+
+        with open(tsv_path, "r", newline="", encoding="utf-8") as f:
+            reader = _csv.DictReader(f, delimiter="\t")
+            for r in reader:
+                try:
+                    ca = int(r["cluster_a"])
+                    cb = int(r["cluster_b"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ca == cb or str(r.get("status", "")).strip().lower() == "merged":
+                    continue
+                if live_ids and (ca not in live_ids or cb not in live_ids):
+                    continue
+                rows.append(
+                    {
+                        "cluster_a": ca,
+                        "cluster_b": cb,
+                        "tetrode": r.get("tetrode", ""),
+                        "preset": r.get("preset", ""),
+                        "cos_sim": r.get("cos_sim", ""),
+                        "template_diff": r.get("template_diff", ""),
+                        "presence_dist_s": r.get("presence_dist_s", ""),
+                        "n_spikes_a": r.get("n_spikes_a", ""),
+                        "n_spikes_b": r.get("n_spikes_b", ""),
+                        "status": r.get("status", "suggested"),
+                    }
+                )
+    except Exception as exc:
+        logger.debug(f"Could not read auto_merge_suggestions.tsv: {exc}")
+        return []
+    return rows
+
+
 def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
     from PyQt5.QtWidgets import (
+        QAbstractItemView,
         QDialog,
         QHBoxLayout,
         QHeaderView,
@@ -1444,7 +1496,8 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
     )
 
     cids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
-    if len(cids) < 2:
+    suggestions = _load_auto_merge_suggestions(controller)
+    if len(cids) < 2 and not suggestions:
         QMessageBox.information(
             parent_gui if isinstance(parent_gui, QWidget) else None,
             "Merge Inspector",
@@ -1452,40 +1505,115 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
         )
         return
 
-    with _get_busy_cursor_ctx():
-        diag = _compute_merge_diagnostics(controller, cids)
-
     dlg = QDialog(parent_gui if isinstance(parent_gui, QWidget) else None)
-    dlg.setWindowTitle(f"[Pairwise Merge Inspector] Clusters {cids}")
-    dlg.resize(780, 420)
+    dlg.setWindowTitle(f"[Pairwise Merge Inspector] Clusters {cids}" if len(cids) >= 2 else "[Pairwise Merge Inspector] Auto-Merge Suggestions")
+    dlg.resize(840, 560 if suggestions else 420)
     vbox = QVBoxLayout(dlg)
 
-    summary_lbl = QLabel(
-        f"<b>合并评估结论:</b> {diag['verdict']}<br>"
-        f"单簇最高 ISI_viol: <b>{max(diag['individual_isi_viol'].values()):.4f}</b> &nbsp;|&nbsp; "
-        f"合并后总脉冲数: <b>{diag['merged_spikes']:,}</b> &nbsp;|&nbsp; "
-        f"合并后 RP 污染: <b>{diag['merged_rp_contam']:.4f}</b> &nbsp;|&nbsp; "
-        f"SpikeInterface Q_gain: <b>{diag['q_gain']:+.3f}</b>"
-    )
+    sug_tbl: QTableWidget | None = None
+    sug_state = {"rows": suggestions}
+
+    summary_lbl = QLabel("请在上方选择一组建议对，或选中至少 2 个簇进行实时合并体检。")
     summary_lbl.setWordWrap(True)
-    vbox.addWidget(summary_lbl)
 
     cols = [
         "pair", "n_a", "n_b", "cos_sim", "l1_sim", "ccg_dip_ratio",
         "burst_asym", "time_overlap", "presence_dist_s", "q_gain", "merged_rp_contam", "merged_isi_viol",
     ]
-    tbl = QTableWidget(len(diag["pairs"]), len(cols), dlg)
+    tbl = QTableWidget(0, len(cols), dlg)
     tbl.setHorizontalHeaderLabels(cols)
     tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-    for r_idx, row in enumerate(diag["pairs"]):
-        for c_idx, key in enumerate(cols):
-            val = row.get(key, "")
-            txt = f"{val:.4f}" if isinstance(val, float) and np.isfinite(val) else str(val)
-            tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+
+    btn_merge = QPushButton("确认合并所选簇 (Merge Selected — Ctrl+Z 可撤回)")
+
+    def _populate_diagnostics(pair_cids: list[int]) -> None:
+        if len(pair_cids) < 2:
+            tbl.setRowCount(0)
+            btn_merge.setEnabled(False)
+            return
+        with _get_busy_cursor_ctx():
+            diag = _compute_merge_diagnostics(controller, pair_cids)
+        summary_lbl.setText(
+            f"<b>合并评估结论 ({pair_cids}):</b> {diag['verdict']}<br>"
+            f"单簇最高 ISI_viol: <b>{max(diag['individual_isi_viol'].values()):.4f}</b> &nbsp;|&nbsp; "
+            f"合并后总脉冲数: <b>{diag['merged_spikes']:,}</b> &nbsp;|&nbsp; "
+            f"合并后 RP 污染: <b>{diag['merged_rp_contam']:.4f}</b> &nbsp;|&nbsp; "
+            f"SpikeInterface Q_gain: <b>{diag['q_gain']:+.3f}</b>"
+        )
+        tbl.setRowCount(len(diag["pairs"]))
+        for r_idx, row in enumerate(diag["pairs"]):
+            for c_idx, key in enumerate(cols):
+                val = row.get(key, "")
+                txt = f"{val:.4f}" if isinstance(val, float) and np.isfinite(val) else str(val)
+                tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        btn_merge.setEnabled(True)
+
+    if suggestions:
+        sug_cols = [
+            "cluster_a", "cluster_b", "tetrode", "preset",
+            "cos_sim", "template_diff", "presence_dist_s", "n_spikes_a", "n_spikes_b",
+        ]
+        vbox.addWidget(QLabel(f"<b>官方 SpikeInterface 自动合并建议 ({len(suggestions)} 对，来自 auto_merge_suggestions.tsv):</b>"))
+        sug_tbl = QTableWidget(len(suggestions), len(sug_cols), dlg)
+        sug_tbl.setHorizontalHeaderLabels(sug_cols)
+        sug_tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        sug_tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+        sug_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+
+        def _fill_sug_table() -> None:
+            rows_now = _load_auto_merge_suggestions(controller)
+            sug_state["rows"] = rows_now
+            sug_tbl.setRowCount(len(rows_now))
+            for r_i, srow in enumerate(rows_now):
+                for c_i, key in enumerate(sug_cols):
+                    sug_tbl.setItem(r_i, c_i, QTableWidgetItem(str(srow.get(key, ""))))
+
+        _fill_sug_table()
+        vbox.addWidget(sug_tbl, 1)
+
+        sug_btn_row = QHBoxLayout()
+        btn_sel_pair = QPushButton("定位选中建议对 (Select Pair)")
+        btn_merge_pair = QPushButton("一键合并此建议对 (Merge Pair — Ctrl+Z 可撤回)")
+        sug_btn_row.addStretch(1)
+        sug_btn_row.addWidget(btn_sel_pair)
+        sug_btn_row.addWidget(btn_merge_pair)
+        vbox.addLayout(sug_btn_row)
+
+        def _selected_sug_pair() -> list[int] | None:
+            row_i = sug_tbl.currentRow()
+            if row_i < 0 or row_i >= len(sug_state["rows"]):
+                if sug_state["rows"]:
+                    row_i = 0
+                    sug_tbl.selectRow(0)
+                else:
+                    return None
+            r = sug_state["rows"][row_i]
+            return [int(r["cluster_a"]), int(r["cluster_b"])]
+
+        def _on_select_pair() -> None:
+            pair = _selected_sug_pair()
+            if pair:
+                controller.supervisor.select(pair)
+                _populate_diagnostics(pair)
+
+        def _on_merge_pair() -> None:
+            pair = _selected_sug_pair()
+            if not pair:
+                return
+            controller.supervisor.select(pair)
+            controller.supervisor.actions.merge()
+            _fill_sug_table()
+            tbl.setRowCount(0)
+            summary_lbl.setText(f"已合并簇 {pair}（可按 Ctrl+Z 撤回）。")
+
+        btn_sel_pair.clicked.connect(_on_select_pair)
+        btn_merge_pair.clicked.connect(_on_merge_pair)
+
+    vbox.addWidget(summary_lbl)
     vbox.addWidget(tbl, 1)
+    _populate_diagnostics(cids)
 
     btn_row = QHBoxLayout()
-    btn_merge = QPushButton("确认合并所选簇 (Merge Selected — Ctrl+Z 可撤回)")
     btn_close = QPushButton("关闭 (Close)")
     btn_row.addStretch(1)
     btn_row.addWidget(btn_merge)

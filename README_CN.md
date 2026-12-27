@@ -453,7 +453,7 @@ python scripts/sort_continuous_tetrode.py `
 
 ### 6.2 `sort_tetrode_snippets_ms5_aligned.py`（默认推荐主线）
 
-集成了 5 倍 `CubicSpline` 亚采样波谷对齐（`taper` 边界平滑衰减）、MountainSort 5 Scheme 1/3 跨块漂移追踪（支持 `--scheme3-memory-blocks` 历史活跃原型记忆与 `--large-cluster-classifier {knn,ms5}`）以及官方无连续流稀疏 `SortingAnalyzer`（全 9 项官方扩展）+ `export_to_phy`。
+集成了 5 倍 `CubicSpline` 亚采样波谷对齐（`taper` 边界平滑衰减）、**4 大零 MATLAB 官方聚类后端**（`--cluster-engine`：`isosplit6` / `klustakwik` / `hdbscan` / `waveclus3_spc`）、核心时窗 PCA（`--feature-window-ms "-0.25,0.65"`）、死丝屏蔽、极端幅度/削顶与可选跨四极管同步伪影隔离（100% 保留原始事件至各四极管 Cluster 0 `noise`）、官方 `find_duplicated_spikes` 去重、MS5 Scheme 3 跨块漂移追踪、完整官方无连续流稀疏 `SortingAnalyzer`（全套 `quality_metrics` + 10× `template_metrics` + `noise_levels` + `spike_amplitudes`）、官方 `auto_merge`（导出 `auto_merge_suggestions.tsv` 并直通 Phy `Alt+P`）以及官方 Bombcell/Threshold/UnitRefine 自动 QC（`--curation-method`）。
 
 ```powershell
 python scripts/sort_tetrode_snippets_ms5_aligned.py `
@@ -467,7 +467,7 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 ```
 
 <details>
-<summary><strong>点击展开：<code>sort_tetrode_snippets_ms5_aligned.py</code> 全部 33 项 CLI 参数表</strong></summary>
+<summary><strong>点击展开：<code>sort_tetrode_snippets_ms5_aligned.py</code> CLI 参数表</strong></summary>
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -480,7 +480,7 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 | `--npca-per-subdivision` | `10` | MS5 `isosplit6` 每次二分使用的 PCA 维数。 |
 | `--detect-threshold-sigma` | `0.0` | 基线 MAD 噪声倍数门控（`>0` 时亚阈值脉冲路由至各四极管 `noise`）。 |
 | `--min-amplitude-uv` | `None` | 显式峰峰值 $\mu\text{V}$ 门限（若设置则覆盖 `--detect-threshold-sigma`）。 |
-| `--detect-sign` | `-1` | 检测极性（`-1` 负向波谷，`1` 正向波峰）。 |
+| `--detect-sign` | `-1` | 检测极性（`-1` 负向波谷，`0` 双向 `|v|`，`1` 正向波峰）。 |
 | `--waveform-samples-per-cluster` | `500` | 供 `SortingAnalyzer`/Phy 使用的每簇抽样波形数（`<=0` 导出全量）。 |
 | `--all-waveforms` | `False` | 向 `_phy_spikes_subset.*` 导出 100% 全量波形云。 |
 | `--align-target-sample` | `None` | 对齐目标波谷点索引（默认自动 `PreThr + 1`，56 点 PLX 为 `17`）。 |
@@ -507,6 +507,15 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 | `--max-cluster-samples` | `300000` | 原生 `isosplit6` 直接聚类的最大脉冲数上限。 |
 | `--max-threads` | `None` | 限制 BLAS/OpenMP/KNN 最大线程数。 |
 | `--random-seed` | `42` | 可复现随机种子。 |
+| `--cluster-engine` | `isosplit6` | 零 MATLAB 聚类后端：`isosplit6`、`klustakwik`、`hdbscan`、`waveclus3_spc`。 |
+| `--feature-window-ms` | `-0.25,0.65` | 围绕对齐波谷的聚类核心时窗（ms，`none` 使用全长波形）。 |
+| `--artifact-mad-sigma` | `12.0` | 极端高幅伪影 MAD 倍数阈值（带 >=500 uV 保护下限，PCA 前路由至 Cluster 0 `noise`）。 |
+| `--artifact-max-uv` | `None` | 显式峰值 uV 硬上限（超出部分在 PCA 前路由至 Cluster 0 `noise`）。 |
+| `--remove-sync-artifacts` | `False` | 跨四极管同步咀嚼/运动伪影隔离（默认关闭以保护海马 SWR 爆发）。 |
+| `--remove-duplicated-spikes` | `False` | 通过官方 `find_duplicated_spikes` 将 `<0.3 ms` 重复脉冲路由至 Cluster 0 `noise`。 |
+| `--auto-merge-mode` | `suggest` | 官方 SI `compute_merge_unit_groups` 模式（`suggest`、`none`、`temporal_splits`、`similarity_correlograms`、`x_contaminations`、`both`）。 |
+| `--curation-method` | `bombcell` | 官方 SI 自动质控标签器（`bombcell`、`threshold`、`unitrefine`、`none`）。 |
+| `--qc-preset` | `allen` | 当 `--curation-method threshold` 时的预设（`allen`、`ibl`、`custom`）。 |
 
 </details>
 

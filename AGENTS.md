@@ -30,7 +30,12 @@ This file is the **single canonical source of truth** for human contributors and
   - Enforce `nblocks=0` and `do_CAR=False` for Kilosort 4 on microwire tetrodes when preprocessing already ran CMR.
   - Align `cluster_group.tsv` to Phy's 0-based `cluster_id` via `cluster_si_unit_ids.tsv`.
   - Always close `phylib.io.model.load_model` handles in `finally:` (`model.close()`) to prevent Windows memmap locks.
-- **Protected Legacy Kernels**: Do **NOT** modify `src/neuroflow_ephys/engines/*.py` or `plugins/invivo_tetrode_plugins.py` unless explicitly requested for those files; they are regression-protected by SHA-256 baselines. (Authorized update on `plugins/invivo_tetrode_plugins.py` for UMAP+HDBSCAN `sklearn >= 1.8` `force_all_finite` compatibility; new curation/denoising/QC tools live in modular sibling `plugins/invivo_curation_plugins.py`.)
+- **Protected Legacy Kernels**: Do **NOT** modify `src/neuroflow_ephys/engines/*.py` or `plugins/invivo_tetrode_plugins.py` unless explicitly requested for those files; they are regression-protected by SHA-256 baselines. (Authorized updates: `plugins/invivo_tetrode_plugins.py` for UMAP+HDBSCAN `sklearn >= 1.8` `force_all_finite` compatibility, and the 4 `.plx` snippet engines in `src/neuroflow_ephys/engines/sort_tetrode_snippets*.py` for the official-native snippet sorting upgrade & legacy bug fixes; new curation/denoising/QC tools live in modular sibling `plugins/invivo_curation_plugins.py`.)
+  - Current snippet engine SHA-256 baselines:
+    - `sort_tetrode_snippets.py`: `592d32c58df24aa6667505d944476d81ab38e1389d1b4fc4d0c286e684faa892`
+    - `sort_tetrode_snippets_ms5_scheme1.py`: `d11305b9469235c2d8590f66a9ebda12b7990d6794ea930ee312703ff72e7e9b`
+    - `sort_tetrode_snippets_ms5_aligned.py`: `2dee31020b2dbd8777a38f2e63ce65218007e51548ca0d48a7c37b2ed41d2579`
+    - `sort_tetrode_snippets_waveclus3.py`: `39d2c21d1360c1176d9c07deccccbc9278f2b7cd12fa642b1c197cdecf685e97`
 - **Portable Paths & Secrets**: Never commit `.env`, `*.sqlite`, `*.db`, or raw recordings. Never store SQLite DBs on SMB network shares.
 
 ## 3. Verification Commands

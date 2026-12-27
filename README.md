@@ -458,7 +458,7 @@ python scripts/sort_continuous_tetrode.py `
 
 ### 6.2 `sort_tetrode_snippets_ms5_aligned.py` (Recommended Default)
 
-Eliminates hardware trigger-clock trough jitter via 5x `CubicSpline` sub-sample alignment (with `taper` boundary decay), runs official MountainSort 5 Scheme 1 or Scheme 3 block drift tracking (with configurable `--scheme3-memory-blocks` and `--large-cluster-classifier {knn,ms5}`), and exports through official recordingless sparse `SortingAnalyzer` (all 9 extensions) + `export_to_phy`.
+Eliminates hardware trigger-clock trough jitter via 5x `CubicSpline` sub-sample alignment (with `taper` boundary decay), supports **4 zero-MATLAB official clustering backends** (`--cluster-engine`: `isosplit6`, `klustakwik`, `hdbscan`, `waveclus3_spc`), Core-Window PCA (`--feature-window-ms "-0.25,0.65"`), dead-wire masking, extreme amplitude/saturation & optional cross-tetrode sync artifact guards (100% PLX trigger retention via per-tetrode Cluster 0 `noise`), official `find_duplicated_spikes`, official Scheme 3 drift tracking, full official recordingless sparse `SortingAnalyzer` (`quality_metrics` + 10x `template_metrics` + `noise_levels` + `spike_amplitudes`), official `auto_merge` (`auto_merge_suggestions.tsv` integrated into Phy `Alt+P`), and official Bombcell/Threshold/UnitRefine QC (`--curation-method`).
 
 ```powershell
 python scripts/sort_tetrode_snippets_ms5_aligned.py `
@@ -472,7 +472,7 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 ```
 
 <details>
-<summary><strong>All 33 CLI Parameters for <code>sort_tetrode_snippets_ms5_aligned.py</code></strong></summary>
+<summary><strong>All CLI Parameters for <code>sort_tetrode_snippets_ms5_aligned.py</code></strong></summary>
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -485,7 +485,7 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 | `--npca-per-subdivision` | `10` | PCA components per MountainSort 5 `isosplit6` subdivision. |
 | `--detect-threshold-sigma` | `0.0` | MAD noise multiple gating active spikes (`>0` routes sub-threshold to per-tetrode Noise). |
 | `--min-amplitude-uv` | `None` | Explicit minimum peak-to-peak $\mu\text{V}$ threshold (overrides `--detect-threshold-sigma`). |
-| `--detect-sign` | `-1` | Spike detection polarity (`-1` negative trough, `1` positive peak). |
+| `--detect-sign` | `-1` | Spike detection polarity (`-1` negative trough, `0` bidirectional `|v|`, `1` positive peak). |
 | `--waveform-samples-per-cluster` | `500` | Waveforms sampled per cluster for `SortingAnalyzer`/Phy (`<=0` exports 100%). |
 | `--all-waveforms` | `False` | Export 100% of waveforms into `_phy_spikes_subset` without subsampling. |
 | `--align-target-sample` | `None` | Aligned trough sample index (default: auto `PreThr + 1`, i.e. `17` on 56-pt PLX). |
@@ -512,6 +512,15 @@ python scripts/sort_tetrode_snippets_ms5_aligned.py `
 | `--max-cluster-samples` | `300000` | Max spikes clustered natively by `isosplit6` before large-cluster classifier extension. |
 | `--max-threads` | `None` | Maximum BLAS/OpenMP/KNN threads. |
 | `--random-seed` | `42` | Random seed for reproducible uniform waveform sampling. |
+| `--cluster-engine` | `isosplit6` | Zero-MATLAB clustering backend: `isosplit6`, `klustakwik`, `hdbscan`, `waveclus3_spc`. |
+| `--feature-window-ms` | `-0.25,0.65` | Core waveform window around aligned trough in ms for clustering (`none` = full snippet). |
+| `--artifact-mad-sigma` | `12.0` | Extreme peak MAD multiple (>=500 uV floor) routed to Cluster 0 `noise` before PCA (`<=0` disables). |
+| `--artifact-max-uv` | `None` | Explicit hard peak uV ceiling above which clips route to Cluster 0 `noise`. |
+| `--remove-sync-artifacts` | `False` | Isolate cross-tetrode synchronous chewing/motion clips (OFF by default to protect SWRs). |
+| `--remove-duplicated-spikes` | `False` | Route intra-unit `<0.3 ms` duplicates via official `find_duplicated_spikes` to Cluster 0 `noise`. |
+| `--auto-merge-mode` | `suggest` | Official SI `compute_merge_unit_groups` mode (`suggest`, `none`, `temporal_splits`, `similarity_correlograms`, `x_contaminations`, `both`). |
+| `--curation-method` | `bombcell` | Official SI automated QC labeler (`bombcell`, `threshold`, `unitrefine`, `none`). |
+| `--qc-preset` | `allen` | Threshold preset when `--curation-method threshold` (`allen`, `ibl`, `custom`). |
 
 </details>
 

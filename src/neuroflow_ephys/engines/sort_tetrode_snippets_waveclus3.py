@@ -2148,9 +2148,21 @@ def _execute_waveclus3_pipeline(
     # Export official SpikeInterface Sorting and recordingless SortingAnalyzer
     logger.info("    Exporting official SpikeInterface Sorting & SortingAnalyzer objects...")
     try:
-        sorting = sc.NumpySorting.from_samples_and_labels(
-            [spike_times], [phy_spike_clusters], sampling_frequency=sampling_rate
-        )
+        try:
+            sorting = sc.NumpySorting.from_samples_and_labels(
+                [spike_times], [phy_spike_clusters], sampling_frequency=sampling_rate
+            )
+        except TypeError:
+            from spikeinterface.core.base import minimum_spike_dtype
+
+            unit_ids_arr = np.unique(phy_spike_clusters)
+            unit_index = np.searchsorted(unit_ids_arr, phy_spike_clusters).astype(np.int64)
+            spikes_vec = np.zeros(len(spike_times), dtype=minimum_spike_dtype)
+            spikes_vec["sample_index"] = spike_times
+            spikes_vec["unit_index"] = unit_index
+            spikes_vec["segment_index"] = 0
+            spikes_vec = spikes_vec[np.argsort(spike_times, kind="mergesort")]
+            sorting = sc.NumpySorting(spikes_vec, float(sampling_rate), unit_ids_arr)
         si_uids = sorting.unit_ids
         idx_to_orig = {cluster_id_to_idx[int(u)]: int(u) for u in unique_units}
         sorting.set_property("tetrode", np.array([cluster_tetrodes.get(idx_to_orig[int(u)], 1) for u in si_uids], dtype=np.int32))
@@ -2181,7 +2193,7 @@ def _execute_waveclus3_pipeline(
                 "dtype": "float32",
                 "is_filtered": True,
                 "probegroup": probegroup,
-                "channel_properties": {"group": channel_shanks},
+                "properties": {"group": channel_shanks},
             },
         )
         qm_ext = sa.compute("quality_metrics", metric_names=["firing_rate", "isi_violation", "presence_ratio"])

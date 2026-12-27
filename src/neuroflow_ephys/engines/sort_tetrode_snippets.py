@@ -873,6 +873,13 @@ def sort_tetrode_spikes_mountainsort5(
             subtract_baseline=subtract_baseline,
             user_recording_duration_sec=recording_duration_sec,
             random_seed=random_seed,
+            tetrode_groups=tetrode_groups,
+            layout=layout,
+            tetrode_slots=tetrode_slots,
+            n_channels_eff=n_channels_eff,
+            probe_file=probe_file,
+            channel_groups=channel_groups,
+            channel_index_base=channel_index_base,
         )
     except Exception as e:
         # Clean up staging directory on error, leaving target_output_dir undamaged
@@ -901,9 +908,31 @@ def _execute_sorting_pipeline(
     subtract_baseline: bool,
     user_recording_duration_sec: float | None,
     random_seed: int,
+    tetrode_groups: list[list[int]] | None = None,
+    layout: dict[str, Any] | None = None,
+    tetrode_slots: list[dict[str, Any]] | None = None,
+    n_channels_eff: int | None = None,
+    probe_file: str | None = None,
+    channel_groups: str | None = None,
+    channel_index_base: int = 0,
 ) -> Path:
     """Internal execution function writing to staging_dir with atomic publishing."""
     import neo.rawio
+
+    if tetrode_groups is None or layout is None or tetrode_slots is None or n_channels_eff is None:
+        tg = _import_tetrode_grouping()
+        tetrode_groups, _ = tg.resolve_tetrode_groups(
+            n_channels=n_channels,
+            probe_file=probe_file,
+            channel_groups=channel_groups,
+            channel_index_base=channel_index_base,
+            min_group_size=2,
+            max_group_size=4,
+            pitch=probe_pitch,
+        )
+        layout = tg.build_snippet_phy_layout(tetrode_groups, n_channels=n_channels, pitch=probe_pitch)
+        tetrode_slots = layout["tetrode_slots"]
+        n_channels_eff = int(layout["n_channels_eff"])
 
     # Initialize reproducible PRNG stream for waveform subsampling across all tetrodes
     rng_sub = np.random.default_rng(random_seed)

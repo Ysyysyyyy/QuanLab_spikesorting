@@ -98,8 +98,14 @@ def test_spec_loader_discovers_all_scripts_and_all_params() -> None:
     assert {"--data-path", "--sorter", "--ms5-scheme", "--denoising", "--no-apply-auto-groups"}.issubset(si_names)
 
     aligned_names = {p.name for p in ids["sort_tetrode_snippets_ms5_aligned"].params}
-    assert {"--data-path", "--align-oversample", "--scheme3-memory-blocks", "--apply-car", "--normalize-wires", "--channel-groups", "--channel-index-base", "--probe-file"}.issubset(aligned_names)
-    assert len(aligned_names) >= 37
+    assert {
+        "--data-path", "--align-oversample", "--scheme3-memory-blocks", "--apply-car",
+        "--normalize-wires", "--channel-groups", "--channel-index-base", "--probe-file",
+        "--cluster-engine", "--feature-window-ms", "--artifact-mad-sigma",
+        "--remove-sync-artifacts", "--auto-merge-mode", "--curation-method",
+        "--remove-duplicated-spikes",
+    }.issubset(aligned_names)
+    assert len(aligned_names) >= 50
 
     for tet_sid in (
         "sort_continuous_tetrode",

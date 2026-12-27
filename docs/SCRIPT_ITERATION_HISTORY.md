@@ -2241,3 +2241,7 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 
 
 
+5. **`.plx` Snippet 旗舰分选全链路官方化升级与遗留 Bug 修复（2026-12-27）**：
+   - **遗留 Bug 根治**：修复 `ms5_aligned` / `ms5_scheme1` / `sort_tetrode_snippets` 未向 `_execute_*` 透传 `tetrode_groups` / `layout` / `tetrode_slots` / `n_channels_eff` 的 `NameError` 与 `whitening_eye` 维度问题；修复 `waveclus3` `properties` 键名与 NumPy 1.26 `NumpySorting` 兼容问题；修复 `Alt+J` 40 kHz Plexon 短片段 `waveform_baseline_flatness` `baseline_window_ms` 覆盖波谷导致误判 `noise` 的问题。
+   - **4 大零 MATLAB 聚类后端 + 伪影隔离**：`sort_tetrode_snippets_ms5_aligned.py` 集成 `--cluster-engine {isosplit6, klustakwik, hdbscan, waveclus3_spc}`、核心时窗 PCA（`--feature-window-ms "-0.25,0.65"`）、死丝屏蔽、极端幅度/削顶与可选跨四极管同步伪影隔离（100% 事件保留至 Cluster 0 `noise`）、双向 `--detect-sign 0` 及官方 `find_duplicated_spikes` 去重。
+   - **完整官方 `SortingAnalyzer` + `auto_merge` + Bombcell QC + Phy `Alt+P` 直通**：注入 `noise_levels` 与 `spike_amplitudes` 补全 `snr` / `amplitude_cutoff` / `amplitude_median` / `noise_cutoff` / `sliding_rp_violation` 及 10× 单通道 `template_metrics`；新增 `--auto-merge-mode` 导出 `auto_merge_suggestions.tsv` 并在 Phy `Alt+P` 中支持一键定位与合并（`Ctrl+Z` 可撤回）；默认切换至官方 `bombcell_label_units`。
