@@ -1,4 +1,4 @@
-# Plexon Online-Filtered Tetrode Snippets + MountainSort 5 Aligned (Protected Engine Adapter)
+# Plexon Online-Filtered Tetrode Snippets + Official-Native MS5 Aligned
 kind: snippet
 snippet_variant: ms5_aligned
 metadata:
@@ -9,8 +9,18 @@ metadata:
   brain_region: CA3
 input:
   data_path: sub-M01/ses-20261201/ephys/recording.plx
+  n_channels: 64
+probe:
+  kind: tetrode
+  probe_pitch: 25.0
+postprocess:
+  curation_method: bombcell
+  auto_merge_mode: suggest
 export:
   output_dir: sub-M01/ses-20261201/phy_snippet_ms5_aligned
 legacy_args:
-  ms5_scheme: "3"
-  detect_threshold: 5.5
+  cluster_engine: isosplit6
+  feature_window_ms: "-0.25,0.65"
+  artifact_mad_sigma: 12.0
+  block_duration_sec: 1800
+  scheme3_memory_blocks: 1

@@ -75,7 +75,7 @@ def run_continuous_sorter(
     group_by_shank = (
         cfg.group_by_shank
         if cfg.group_by_shank is not None
-        else (is_tetrode and cfg.name != "kilosort4")
+        else is_tetrode
     )
 
     if cfg.name == "kilosort4":
@@ -90,24 +90,65 @@ def run_continuous_sorter(
         nblocks = 0 if is_tetrode else int(cfg.nblocks)
         ks4_params: dict = {
             "nblocks": nblocks,
+            "do_correction": bool(nblocks > 0),
             "batch_size": int(cfg.ks4_batch_size),
             "Th_universal": float(cfg.ks4_th_universal),
             "Th_learned": float(cfg.ks4_th_learned),
             "do_CAR": False,
+            "invert_sign": bool(int(cfg.detect_sign) == 1),
             "templates_from_data": bool(templates_from_data),
         }
-        if cfg.ks4_dmin is not None:
-            ks4_params["dmin"] = float(cfg.ks4_dmin)
+        if is_tetrode:
+            pitch = float(probe_cfg.probe_pitch)
+            ks4_params["whitening_range"] = int(cfg.ks4_whitening_range) if cfg.ks4_whitening_range is not None else 4
+            ks4_params["nearest_chans"] = int(cfg.ks4_nearest_chans) if cfg.ks4_nearest_chans is not None else 4
+            ks4_params["max_channel_distance"] = (
+                float(cfg.ks4_max_channel_distance) if cfg.ks4_max_channel_distance is not None else max(50.0, 2.0 * pitch)
+            )
+            ks4_params["dmin"] = float(cfg.ks4_dmin) if cfg.ks4_dmin is not None else pitch
+            ks4_params["dminx"] = float(cfg.ks4_dminx) if cfg.ks4_dminx is not None else pitch
+        else:
+            if cfg.ks4_dmin is not None:
+                ks4_params["dmin"] = float(cfg.ks4_dmin)
+            if cfg.ks4_dminx is not None:
+                ks4_params["dminx"] = float(cfg.ks4_dminx)
+            if cfg.ks4_whitening_range is not None:
+                ks4_params["whitening_range"] = int(cfg.ks4_whitening_range)
+            if cfg.ks4_nearest_chans is not None:
+                ks4_params["nearest_chans"] = int(cfg.ks4_nearest_chans)
+            if cfg.ks4_max_channel_distance is not None:
+                ks4_params["max_channel_distance"] = float(cfg.ks4_max_channel_distance)
         if cfg.ks4_artifact_threshold is not None:
             ks4_params["artifact_threshold"] = float(cfg.ks4_artifact_threshold)
 
+        rec_for_ks4 = rec_pre
+        if group_by_shank and rec_pre.get_channel_groups() is not None:
+            import numpy as np
+
+            groups_arr = np.asarray(rec_pre.get_channel_groups())
+            ch_ids = rec_pre.get_channel_ids()
+            valid_ch = []
+            for g in np.unique(groups_arr):
+                g_chs = ch_ids[groups_arr == g]
+                if len(g_chs) >= 2:
+                    valid_ch.extend(g_chs.tolist())
+                elif logger:
+                    logger.warning(f"  Skipping KS4 on group {g}: only {len(g_chs)} channel(s) (< 2) after bad-channel removal.")
+            if not valid_ch:
+                raise RuntimeError("No channel group has >= 2 channels remaining for Kilosort 4.")
+            if len(valid_ch) < len(ch_ids):
+                rec_for_ks4 = rec_pre.select_channels(valid_ch)
+
+        runner = si.run_sorter_by_property if group_by_shank else si.run_sorter
+        extra = {"grouping_property": "group"} if group_by_shank else {}
         with si_numpy1_from_samples_compat():
-            sorting = si.run_sorter(
+            sorting = runner(
                 sorter_name="kilosort4",
-                recording=rec_pre,
+                recording=rec_for_ks4,
                 folder=str(work_dir),
                 remove_existing_folder=True,
                 verbose=True,
+                **extra,
                 **ks4_params,
             )
 

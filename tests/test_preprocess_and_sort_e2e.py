@@ -203,19 +203,29 @@ def test_official_curation_labelers(tmp_path: Path, monkeypatch) -> None:
         index=[0, 1, 2, 3],
     )
 
-    # 1. Default threshold_metrics_label_units (inclusive boundaries & NaN -> mua)
-    res_th = label_units_official(qm_df, analyzer=None, cfg=PostprocessConfig())
+    # 1. Custom threshold_metrics_label_units (inclusive boundaries & NaN -> mua)
+    res_th = label_units_official(
+        qm_df, analyzer=None, cfg=PostprocessConfig(curation_method="threshold", qc_preset="custom")
+    )
     assert list(res_th["group"]) == ["good", "good", "mua", "mua"]
+
+    # 1b. Allen, IBL & none curation modes
+    res_allen = label_units_official(
+        qm_df, analyzer=None, cfg=PostprocessConfig(curation_method="threshold", qc_preset="allen")
+    )
+    assert res_allen["group"].iloc[0] == "good" and res_allen["group"].iloc[2] == "mua"
+    res_none = label_units_official(qm_df, analyzer=None, cfg=PostprocessConfig(curation_method="none"))
+    assert set(res_none["group"]) == {"unsorted"}
 
     # 2. Custom JSON thresholds file
     th_file = tmp_path / "thresholds.json"
     th_file.write_text(json.dumps({"snr": {"greater": 9.0}}), encoding="utf-8")
     res_json = label_units_official(
-        qm_df, analyzer=None, cfg=PostprocessConfig(curation_thresholds_file=str(th_file))
+        qm_df, analyzer=None, cfg=PostprocessConfig(curation_method="threshold", curation_thresholds_file=str(th_file))
     )
     assert list(res_json["group"]) == ["mua", "mua", "good", "good"]
 
-    # 3. Bombcell mode mapping
+    # 3. Bombcell mode mapping (`non_soma` -> `mua` for Phy preservation)
     monkeypatch.setattr(
         scur,
         "bombcell_label_units",
@@ -228,7 +238,7 @@ def test_official_curation_labelers(tmp_path: Path, monkeypatch) -> None:
         qm_df, analyzer=object(), cfg=PostprocessConfig(curation_method="bombcell")
     )
     assert list(res_bc["bombcell_label"]) == ["non_soma_good", "non_soma_mua", "non_soma", "good"]
-    assert list(res_bc["group"]) == ["good", "mua", "noise", "good"]
+    assert list(res_bc["group"]) == ["good", "mua", "mua", "good"]
 
     # 4. UnitRefine mode requires at least one model & maps sua/mua/noise
     try:

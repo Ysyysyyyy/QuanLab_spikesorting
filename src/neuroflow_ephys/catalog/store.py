@@ -196,10 +196,12 @@ class CatalogStore:
                     cluster_id=int(row["cluster_id"]),
                     si_unit_id=str(row.get("si_unit_id", row["cluster_id"])),
                     group=grp,
-                    num_spikes=_opt_int(row.get("num_spikes")),
+                    num_spikes=_opt_int(row.get("num_spikes", row.get("n_spikes"))),
                     firing_rate=_opt_float(row.get("firing_rate")),
                     snr=_opt_float(row.get("snr")),
-                    isi_violations_ratio=_opt_float(row.get("isi_violations_ratio", row.get("isi_violation"))),
+                    isi_violations_ratio=_opt_float(
+                        row.get("isi_violations_ratio", row.get("isi_violation", row.get("isi_violation_rate")))
+                    ),
                     rp_contamination=_opt_float(row.get("rp_contamination")),
                     amplitude_cutoff=_opt_float(row.get("amplitude_cutoff")),
                     presence_ratio=_opt_float(row.get("presence_ratio")),

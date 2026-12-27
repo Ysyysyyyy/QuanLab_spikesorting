@@ -22,6 +22,7 @@ preprocess:
   filter_type: highpass
   freq_min: 300.0
   artifact_removal: saturation
+  bad_channel_method: auto
   denoising: cmr
   cache_preprocessed: true
 sorter:
@@ -30,6 +31,8 @@ sorter:
 postprocess:
   similarity_method: l1
   remove_redundant_units: true
+  curation_method: bombcell
+  auto_merge_mode: suggest
 export:
   output_dir: sub-M01/ses-20261201/ks4_silicon
   export_phy: true

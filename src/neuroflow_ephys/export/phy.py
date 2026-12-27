@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import logging
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -122,9 +124,10 @@ def export_to_phy_bundle(
     qm_df: pd.DataFrame,
     tm_df: pd.DataFrame | None,
     cfg: ExportConfig,
+    merge_suggestions: list[dict[str, Any]] | None = None,
     logger: logging.Logger | None = None,
 ) -> tuple[Path, Path, int]:
-    """Export Phy directory, 0-based `cluster_group.tsv`, `channel_shanks.npy`, and verify."""
+    """Export Phy directory, 0-based `cluster_group.tsv`, `auto_merge_suggestions.tsv`, `channel_shanks.npy`, and verify."""
     phy_dir = output_dir / "phy_export"
     sexp.export_to_phy(
         sorting_analyzer=analyzer,
@@ -138,13 +141,44 @@ def export_to_phy_bundle(
         verbose=True,
     )
 
-    write_phy_cluster_groups_and_summary(
+    summary_df = write_phy_cluster_groups_and_summary(
         phy_dir=phy_dir,
         output_dir=output_dir,
         qm_df=qm_df,
         tm_df=tm_df,
         apply_auto_groups=bool(cfg.apply_auto_groups),
     )
+
+    si_to_phy: dict[str, int] = {
+        str(row["si_unit_id"]): int(row["cluster_id"])
+        for _, row in summary_df.iterrows()
+    }
+    with open(phy_dir / "auto_merge_suggestions.tsv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter="\t")
+        w.writerow(
+            [
+                "cluster_a", "cluster_b", "tetrode", "preset",
+                "cos_sim", "template_diff", "presence_dist_s",
+                "n_spikes_a", "n_spikes_b", "status",
+            ]
+        )
+        for mr in merge_suggestions or []:
+            raw_a = str(mr.get("si_unit_a", mr.get("cluster_a", "")))
+            raw_b = str(mr.get("si_unit_b", mr.get("cluster_b", "")))
+            ca = si_to_phy.get(raw_a)
+            cb = si_to_phy.get(raw_b)
+            if mr.get("status") == "merged":
+                out_a: Any = ca if ca is not None else raw_a
+                out_b: Any = cb if cb is not None else raw_b
+            else:
+                if ca is None or cb is None or ca == cb:
+                    continue
+                out_a, out_b = min(ca, cb), max(ca, cb)
+            w.writerow([
+                out_a, out_b, mr.get("tetrode", 0), mr.get("preset", ""),
+                mr.get("cos_sim", ""), mr.get("template_diff", ""), mr.get("presence_dist_s", ""),
+                mr.get("n_spikes_a", 0), mr.get("n_spikes_b", 0), mr.get("status", "suggested"),
+            ])
 
     shanks = rec_pre.get_property("shank_id")
     if shanks is None:

@@ -71,10 +71,19 @@ class PreprocessConfig(_StrictModel):
     artifact_method_kwargs: dict[str, Any] = Field(default_factory=dict)
     remove_channels: list[str] | str | None = None
     detect_bad_channels: bool = True
-    bad_channel_method: str = "coherence+psd"
+    bad_channel_method: Literal["auto", "coherence+psd", "mad", "std", "neighborhood_r2"] = "auto"
     max_bad_channel_fraction: float = 0.5
     allow_high_bad_fraction: bool = False
     denoising: Literal["cmr", "car", "destripe", "local_cmr", "local_car", "none"] = "cmr"
+    motion_preset: Literal[
+        "none",
+        "dredge_fast",
+        "dredge",
+        "nonrigid_accurate",
+        "nonrigid_fast_and_accurate",
+        "rigid_fast",
+        "kilosort_like",
+    ] = "none"
     cache_preprocessed: bool = False
 
 
@@ -90,6 +99,10 @@ class SorterConfig(_StrictModel):
     ks4_th_learned: float = 8.0
     ks4_batch_size: int = 60000
     ks4_dmin: float | None = None
+    ks4_dminx: float | None = None
+    ks4_whitening_range: int | None = None
+    ks4_nearest_chans: int | None = None
+    ks4_max_channel_distance: float | None = None
     ks4_artifact_threshold: float | None = None
     ks4_templates_from_data: bool | None = None
 
@@ -130,7 +143,7 @@ class PostprocessConfig(_StrictModel):
     duplicate_censored_ms: float = 0.3
     remove_redundant_units: bool = False
     redundant_threshold: float = 0.9
-    max_spikes_per_unit: int = 300
+    max_spikes_per_unit: int = 500
     ms_before: float = 1.0
     ms_after: float = 2.0
     similarity_method: Literal["l1", "cosine"] = "l1"
@@ -138,11 +151,21 @@ class PostprocessConfig(_StrictModel):
     compute_template_metrics: bool = True
     compute_correlograms: bool = True
     compute_isi_histograms: bool = False
+    compute_pca_metrics: bool = True
+    auto_merge_mode: Literal[
+        "suggest",
+        "none",
+        "temporal_splits",
+        "similarity_correlograms",
+        "x_contaminations",
+        "both",
+    ] = "suggest"
     qc_max_isi: float = 0.5
     qc_max_amp_cutoff: float = 0.1
     qc_min_presence: float = 0.8
     qc_min_snr: float = 2.0
-    curation_method: Literal["threshold", "bombcell", "unitrefine"] = "threshold"
+    curation_method: Literal["bombcell", "threshold", "unitrefine", "none"] = "bombcell"
+    qc_preset: Literal["allen", "ibl", "custom"] = "allen"
     curation_thresholds_file: str | None = None
     unitrefine_noise_model: str | None = None
     unitrefine_sua_mua_model: str | None = None

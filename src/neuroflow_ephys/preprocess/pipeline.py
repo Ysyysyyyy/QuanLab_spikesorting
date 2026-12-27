@@ -52,6 +52,7 @@ def preprocess_recording(
     rec: si.BaseRecording,
     cfg: PreprocessConfig,
     scratch_dir: Path | None = None,
+    probe_kind: str = "silicon",
     logger: logging.Logger | None = None,
 ) -> PreprocessResult:
     """Execute official SpikeInterface preprocessing with bad-channel fraction circuit breaker."""
@@ -103,11 +104,15 @@ def preprocess_recording(
 
     if cfg.detect_bad_channels:
         n_before = rec_clean.get_num_channels()
+        if cfg.bad_channel_method == "auto":
+            eff_bad_method = "mad" if (probe_kind == "tetrode" or n_before < 12) else "coherence+psd"
+        else:
+            eff_bad_method = str(cfg.bad_channel_method)
         try:
-            bad_ids, _ = si.detect_bad_channels(rec_clean, method=cfg.bad_channel_method)
+            bad_ids, _ = si.detect_bad_channels(rec_clean, method=eff_bad_method)
         except Exception as exc:
             if logger:
-                logger.debug(f"  Automatic bad channel detection skipped: {exc}")
+                logger.debug(f"  Automatic bad channel detection ({eff_bad_method}) skipped: {exc}")
             bad_ids = []
 
         if len(bad_ids) > 0:
@@ -166,6 +171,22 @@ def preprocess_recording(
 
     if logger:
         logger.info(f"  Preprocessing configured: filter={cfg.filter_type}, denoising={cfg.denoising}.")
+
+    if cfg.motion_preset != "none":
+        if probe_kind == "tetrode":
+            raise ValueError(
+                "motion_preset (DREDge spatial motion correction) is only valid for silicon probes, "
+                "not discrete microwire tetrodes."
+            )
+        motion_dir = (scratch_dir / "motion_correction") if scratch_dir is not None else None
+        if logger:
+            logger.info(f"  Applying official SpikeInterface correct_motion (preset={cfg.motion_preset})...")
+        rec_pre = si.correct_motion(
+            rec_pre,
+            preset=str(cfg.motion_preset),
+            folder=str(motion_dir) if motion_dir is not None else None,
+            overwrite=True,
+        )
 
     cache_dir: Path | None = None
     if cfg.cache_preprocessed:

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .config.io import export_json_schema, load_config
-from .config.models import ExportConfig, InputConfig, PipelineConfig, PreprocessConfig, ProbeConfig, RuntimeConfig, SorterConfig
+from .config.models import ExportConfig, InputConfig, PipelineConfig, PostprocessConfig, PreprocessConfig, ProbeConfig, RuntimeConfig, SorterConfig
 from .core.paths import PathResolver
 from .pipeline.runner import run_recipe
 from .version import __version__
@@ -72,7 +72,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cont.add_argument("--detect-sign", type=int, default=-1, choices=[-1, 0, 1])
     p_cont.add_argument("--detect-threshold", type=float, default=None)
     p_cont.add_argument("--filter-type", type=str, default="bandpass", choices=["bandpass", "highpass", "none"])
+    p_cont.add_argument("--bad-channel-method", type=str, default="auto", choices=["auto", "coherence+psd", "mad", "std", "neighborhood_r2"])
     p_cont.add_argument("--denoising", type=str, default="cmr", choices=["cmr", "car", "destripe", "local_cmr", "local_car", "none"])
+    p_cont.add_argument("--motion-preset", type=str, default="none", choices=["none", "dredge_fast", "dredge", "nonrigid_accurate", "nonrigid_fast_and_accurate", "rigid_fast", "kilosort_like"])
+    p_cont.add_argument("--curation-method", type=str, default="bombcell", choices=["bombcell", "threshold", "unitrefine", "none"])
+    p_cont.add_argument("--auto-merge-mode", type=str, default="suggest", choices=["suggest", "none", "temporal_splits", "similarity_correlograms", "x_contaminations", "both"])
     p_cont.add_argument("--n-jobs", type=int, default=1)
     p_cont.add_argument("--cache-preprocessed", action="store_true", default=False)
 
@@ -188,13 +192,19 @@ def main(argv: list[str] | None = None) -> int:
             ),
             preprocess=PreprocessConfig(
                 filter_type=args.filter_type,
+                bad_channel_method=args.bad_channel_method,
                 denoising=args.denoising,
+                motion_preset=args.motion_preset,
                 cache_preprocessed=args.cache_preprocessed,
             ),
             sorter=SorterConfig(
                 name=args.sorter,
                 detect_sign=args.detect_sign,
                 detect_threshold=args.detect_threshold,
+            ),
+            postprocess=PostprocessConfig(
+                curation_method=args.curation_method,
+                auto_merge_mode=args.auto_merge_mode,
             ),
             export=ExportConfig(output_dir=args.output_dir),
         )

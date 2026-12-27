@@ -17,6 +17,7 @@ preprocess:
   filter_type: bandpass
   freq_min: 300.0
   freq_max: 6000.0
+  bad_channel_method: auto
   denoising: cmr
 sorter:
   name: lupin
@@ -24,5 +25,7 @@ sorter:
   lupin_matching_engine: circus-omp
 postprocess:
   similarity_method: l1
+  curation_method: bombcell
+  auto_merge_mode: suggest
 export:
   output_dir: sub-M01/ses-20261201/lupin_tetrode

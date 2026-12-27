@@ -90,11 +90,25 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
 
     if cfg.kind == "snippet":
         res = run_snippet_adapter(cfg, resolver=resolver, logger=logger)
-        _register_manifest_if_enabled(cfg, res.manifest, None, resolver, logger)
+        summary_p = (
+            (res.phy_dir / "sorting_summary_table.tsv")
+            if res.phy_dir and (res.phy_dir / "sorting_summary_table.tsv").is_file()
+            else (res.output_dir / "sorting_summary_table.tsv")
+        )
+        _register_manifest_if_enabled(
+            cfg, res.manifest, summary_p if summary_p.is_file() else None, resolver, logger
+        )
         return res
     if cfg.kind == "mclust":
         res = run_mclust_adapter(cfg, resolver=resolver, logger=logger)
-        _register_manifest_if_enabled(cfg, res.manifest, None, resolver, logger)
+        summary_p = (
+            (res.phy_dir / "sorting_summary_table.tsv")
+            if res.phy_dir and (res.phy_dir / "sorting_summary_table.tsv").is_file()
+            else (res.output_dir / "sorting_summary_table.tsv")
+        )
+        _register_manifest_if_enabled(
+            cfg, res.manifest, summary_p if summary_p.is_file() else None, resolver, logger
+        )
         return res
 
     t0 = time.time()
@@ -126,7 +140,13 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
         rec = attach_probe(rec, probe)
 
     if "preprocess" in steps:
-        prep = preprocess_recording(rec=rec, cfg=cfg.preprocess, scratch_dir=scratch_dir, logger=logger)
+        prep = preprocess_recording(
+            rec=rec,
+            cfg=cfg.preprocess,
+            scratch_dir=scratch_dir,
+            probe_kind=cfg.probe.kind,
+            logger=logger,
+        )
         rec_pre, rec_clean = prep.rec_pre, prep.rec_clean
         bad_channels, cache_dir = prep.bad_channels, prep.cache_dir
     else:
@@ -161,6 +181,7 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
                 analyzer_dir=analyzer_dir,
                 cfg=cfg.postprocess,
                 logger=logger,
+                is_tetrode=(cfg.probe.kind == "tetrode"),
             )
             post.qm_df.to_csv(output_dir / "curation_report.csv")
             good_count, mua_count, noise_count = post.good_count, post.mua_count, post.noise_count
@@ -174,6 +195,7 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
                     qm_df=post.qm_df,
                     tm_df=post.tm_df,
                     cfg=cfg.export,
+                    merge_suggestions=post.merge_suggestions,
                     logger=logger,
                 )
                 if n_spikes == 0 and (phy_dir / "spike_times.npy").is_file():

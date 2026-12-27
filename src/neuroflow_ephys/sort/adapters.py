@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -25,16 +26,70 @@ _SNIPPET_SCRIPTS = {
 }
 
 
-def _dict_to_cli_flags(extra: dict[str, Any]) -> list[str]:
+_SNIPPET_BOOL_OPTIONAL = {
+    "apply_auto_groups",
+    "subtract_baseline",
+    "normalize_wires",
+    "apply_car",
+    "remove_sync_artifacts",
+    "remove_duplicated_spikes",
+}
+
+
+def _dict_to_cli_flags(extra: dict[str, Any], boolean_optional_keys: set[str] | None = None) -> list[str]:
     flags: list[str] = []
+    bool_opt = boolean_optional_keys or set()
     for k, v in extra.items():
         flag = f"--{k.replace('_', '-')}"
         if isinstance(v, bool):
             if v:
                 flags.append(flag)
+            elif k in bool_opt:
+                flags.append(f"--no-{k.replace('_', '-')}")
         elif v is not None:
             flags.extend([flag, str(v)])
     return flags
+
+
+def _format_channel_groups(groups: str | list[list[int]] | None) -> str | None:
+    if groups is None:
+        return None
+    if isinstance(groups, str):
+        return groups
+    return ";".join(",".join(str(int(c)) for c in grp) for grp in groups)
+
+
+def _read_legacy_metadata(phy_dir: Path | None, output_dir: Path) -> dict[str, Any]:
+    for base in ([phy_dir] if phy_dir else []) + [output_dir]:
+        mp = base / "sorting_metadata.json"
+        if mp.is_file():
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+    return {}
+
+
+def _locate_analyzer_dir(phy_dir: Path | None, output_dir: Path) -> Path | None:
+    for cand in (
+        (phy_dir / "spikeinterface_analyzer") if phy_dir else None,
+        output_dir / "spikeinterface_analyzer",
+        output_dir / "sorting_analyzer",
+    ):
+        if cand is not None and cand.is_dir():
+            return cand
+    return None
+
+
+def _locate_summary_tsv(phy_dir: Path | None, output_dir: Path) -> Path | None:
+    for cand in (
+        (phy_dir / "sorting_summary_table.tsv") if phy_dir else None,
+        output_dir / "sorting_summary_table.tsv",
+    ):
+        if cand is not None and cand.is_file():
+            return cand
+    return None
 
 
 def _summarize_phy_counts(phy_dir: Path) -> tuple[int, int, int, int, int]:
@@ -80,14 +135,34 @@ def run_snippet_adapter(
     output_dir = resolver.resolve_output(cfg.export.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    merged_args: dict[str, Any] = {}
+    if cfg.input.n_channels is not None:
+        merged_args["n_channels"] = cfg.input.n_channels
+    if cfg.probe.probe_pitch is not None:
+        merged_args["probe_pitch"] = cfg.probe.probe_pitch
+    if cfg.probe.probe_file:
+        merged_args["probe_file"] = cfg.probe.probe_file
+    cg_str = _format_channel_groups(cfg.probe.channel_groups)
+    if cg_str:
+        merged_args["channel_groups"] = cg_str
+        merged_args["channel_index_base"] = cfg.probe.channel_index_base
+    merged_args["apply_auto_groups"] = cfg.export.apply_auto_groups
+    if cfg.snippet_variant == "ms5_aligned":
+        merged_args["curation_method"] = cfg.postprocess.curation_method
+        merged_args["qc_preset"] = cfg.postprocess.qc_preset
+        merged_args["auto_merge_mode"] = cfg.postprocess.auto_merge_mode
+        merged_args["remove_duplicated_spikes"] = cfg.postprocess.remove_duplicated_spikes
+        merged_args["duplicate_censored_ms"] = cfg.postprocess.duplicate_censored_ms
+    merged_args.update(cfg.legacy_args)
+
     cmd = [
         sys.executable,
         str(engine_path),
-        "--plx-file",
+        "--data-path",
         str(data_path),
         "--output-dir",
         str(output_dir),
-        *_dict_to_cli_flags(cfg.legacy_args),
+        *_dict_to_cli_flags(merged_args, boolean_optional_keys=_SNIPPET_BOOL_OPTIONAL),
     ]
     env = os.environ.copy()
     if cfg.snippet_variant == "waveclus3":
@@ -96,13 +171,19 @@ def run_snippet_adapter(
             env["WAVECLUS_PATH"] = str(wc_dir)
 
     if logger:
-        logger.info(f"  Executing legacy snippet engine via adapter: {script_name}")
+        logger.info(f"  Executing snippet engine via adapter: {script_name}")
     subprocess.run(cmd, env=env, check=True)
 
     phy_dir = _locate_phy_dir(output_dir)
+    analyzer_dir = _locate_analyzer_dir(phy_dir, output_dir)
+    summary_path = _locate_summary_tsv(phy_dir, output_dir)
+    meta = _read_legacy_metadata(phy_dir, output_dir)
     n_units, good_u, mua_u, noise_u, n_spikes = _summarize_phy_counts(phy_dir) if phy_dir else (0, 0, 0, 0, 0)
     param_hash = cfg.param_hash()
     run_id = f"{cfg.metadata.session_id}_{cfg.snippet_variant}_{param_hash}"
+    sr_hz = meta.get("sampling_frequency_hz") or (meta.get("clocks", {}) or {}).get("global_sampling_rate_hz")
+    n_ch_raw = meta.get("num_channels") or (meta.get("parameters", {}) or {}).get("n_channels") or cfg.input.n_channels
+    dur_sec = meta.get("recording_duration_sec")
     manifest = RunManifest(
         package_version=__version__,
         run_id=run_id,
@@ -119,10 +200,17 @@ def run_snippet_adapter(
         raw_rel_path=resolver.to_relative_data(data_path),
         output_rel_path=resolver.to_relative_output(output_dir),
         phy_rel_path=resolver.to_relative_output(phy_dir) if phy_dir else None,
+        analyzer_rel_path=resolver.to_relative_output(analyzer_dir) if analyzer_dir else None,
+        summary_rel_path=resolver.to_relative_output(summary_path) if summary_path else None,
         sorter=f"snippet_{cfg.snippet_variant}",
+        sorter_version=str(meta.get("waveclus_version") or meta.get("pipeline_script") or "native"),
         param_hash=param_hash,
         params=cfg.algorithmic_dict(),
         data_format="plexon_snippets",
+        sampling_frequency_hz=float(sr_hz) if sr_hz is not None else None,
+        num_channels_raw=int(n_ch_raw) if n_ch_raw is not None else 0,
+        num_channels=int(n_ch_raw) if n_ch_raw is not None else 0,
+        duration_sec=float(dur_sec) if dur_sec is not None else None,
         n_units=n_units,
         good_units=good_u,
         mua_units=mua_u,
@@ -136,6 +224,7 @@ def run_snippet_adapter(
         param_hash=param_hash,
         output_dir=output_dir,
         phy_dir=phy_dir,
+        analyzer_dir=analyzer_dir,
         manifest_path=manifest_path,
         manifest=manifest,
     )
@@ -156,7 +245,7 @@ def run_mclust_adapter(
     cmd = [
         sys.executable,
         str(engine_path),
-        "--mclust-dir",
+        "--input-dir",
         str(data_path),
         "--output-dir",
         str(output_dir),
@@ -167,9 +256,15 @@ def run_mclust_adapter(
     subprocess.run(cmd, check=True)
 
     phy_dir = _locate_phy_dir(output_dir)
+    analyzer_dir = _locate_analyzer_dir(phy_dir, output_dir)
+    summary_path = _locate_summary_tsv(phy_dir, output_dir)
+    meta = _read_legacy_metadata(phy_dir, output_dir)
     n_units, good_u, mua_u, noise_u, n_spikes = _summarize_phy_counts(phy_dir) if phy_dir else (0, 0, 0, 0, 0)
     param_hash = cfg.param_hash()
     run_id = f"{cfg.metadata.session_id}_mclust_{param_hash}"
+    sr_hz = meta.get("sampling_frequency_hz") or (meta.get("clocks", {}) or {}).get("global_sampling_rate_hz")
+    n_ch_raw = meta.get("num_channels") or cfg.input.n_channels
+    dur_sec = meta.get("recording_duration_sec")
     manifest = RunManifest(
         package_version=__version__,
         run_id=run_id,
@@ -186,10 +281,17 @@ def run_mclust_adapter(
         raw_rel_path=resolver.to_relative_data(data_path),
         output_rel_path=resolver.to_relative_output(output_dir),
         phy_rel_path=resolver.to_relative_output(phy_dir) if phy_dir else None,
+        analyzer_rel_path=resolver.to_relative_output(analyzer_dir) if analyzer_dir else None,
+        summary_rel_path=resolver.to_relative_output(summary_path) if summary_path else None,
         sorter="mclust4.4",
+        sorter_version="4.4",
         param_hash=param_hash,
         params=cfg.algorithmic_dict(),
         data_format="mclust",
+        sampling_frequency_hz=float(sr_hz) if sr_hz is not None else None,
+        num_channels_raw=int(n_ch_raw) if n_ch_raw is not None else 0,
+        num_channels=int(n_ch_raw) if n_ch_raw is not None else 0,
+        duration_sec=float(dur_sec) if dur_sec is not None else None,
         n_units=n_units,
         good_units=good_u,
         mua_units=mua_u,
@@ -203,6 +305,7 @@ def run_mclust_adapter(
         param_hash=param_hash,
         output_dir=output_dir,
         phy_dir=phy_dir,
+        analyzer_dir=analyzer_dir,
         manifest_path=manifest_path,
         manifest=manifest,
     )

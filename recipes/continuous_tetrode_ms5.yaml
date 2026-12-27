@@ -24,6 +24,7 @@ preprocess:
   filter_type: bandpass
   freq_min: 300.0
   freq_max: 6000.0
+  bad_channel_method: auto
   denoising: cmr
   cache_preprocessed: true
 sorter:
@@ -34,6 +35,8 @@ sorter:
 postprocess:
   similarity_method: l1
   remove_duplicated_spikes: false
+  curation_method: bombcell
+  auto_merge_mode: suggest
 export:
   output_dir: sub-M01/ses-20261201/ms5_tetrode
   export_phy: true

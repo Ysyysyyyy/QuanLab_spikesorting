@@ -95,7 +95,17 @@ def test_spec_loader_discovers_all_scripts_and_all_params() -> None:
 
     # Check key flags across continuous, snippet, waveclus3, mclust, and export
     si_names = {p.name for p in ids["sort_silicon_probe"].params}
-    assert {"--data-path", "--sorter", "--ms5-scheme", "--denoising", "--no-apply-auto-groups"}.issubset(si_names)
+    assert {
+        "--data-path", "--sorter", "--ms5-scheme", "--denoising", "--no-apply-auto-groups",
+        "--curation-method", "--auto-merge-mode", "--bad-channel-method",
+        "--ks4-whitening-range", "--motion-preset", "--group-by-shank",
+    }.issubset(si_names)
+
+    tet_cont_names = {p.name for p in ids["sort_continuous_tetrode"].params}
+    assert {
+        "--curation-method", "--auto-merge-mode", "--bad-channel-method",
+        "--ks4-whitening-range", "--group-by-shank", "--ks4-nearest-chans",
+    }.issubset(tet_cont_names)
 
     aligned_names = {p.name for p in ids["sort_tetrode_snippets_ms5_aligned"].params}
     assert {
