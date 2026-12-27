@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import json
 import logging
 import sys
@@ -53,10 +54,12 @@ except ImportError:
     torch = None
 
 # SpikeInterface official modules
+import spikeinterface.curation as scur
 import spikeinterface.full as si
 import spikeinterface.exporters as sexp
 from spikeinterface.core.base import minimum_spike_dtype
 from spikeinterface.core.npzsortingextractor import NpzSortingExtractor
+from spikeinterface.metrics.template import get_single_channel_template_metric_names
 from probeinterface import Probe, generate_linear_probe, read_probeinterface, read_prb
 
 
@@ -147,10 +150,17 @@ def _si_numpy1_from_samples_compat():
             finally:
                 np.argsort = orig_argsort
 
+    def _global_argsort_compat(a, axis=-1, kind=None, order=None, *, stable=None):
+        if stable is not None and kind is None:
+            kind = "stable" if stable else "quicksort"
+        return orig_argsort(a, axis=axis, kind=kind, order=order)
+
     NpzSortingExtractor.write_sorting = _compat_npz_write
+    np.argsort = _global_argsort_compat
     try:
         yield
     finally:
+        np.argsort = orig_argsort
         si.NumpySorting.from_samples_and_labels = orig_fn
         si.BaseSorting._compute_and_cache_spike_vector = orig_cache_sv
         NpzSortingExtractor.write_sorting = orig_npz_write
@@ -496,6 +506,384 @@ def _verify_phy_export(phy_dir: Path, copy_binary: bool, logger: logging.Logger)
             model.close()
 
 
+def _resolve_legacy_denoising(
+    denoising: str,
+    car_mode: str | None,
+    car_operator: str | None,
+) -> str:
+    """Map legacy --car-mode/--car-operator flags onto --denoising when provided."""
+    if car_mode is None and car_operator is None:
+        return str(denoising)
+    cm = str(car_mode or "global")
+    co = str(car_operator or "median")
+    if cm == "none":
+        return "none"
+    if cm == "local":
+        return "local_car" if co in ("average", "mean") else "local_cmr"
+    return "car" if co in ("average", "mean") else "cmr"
+
+
+def _resolve_bad_channel_method(method: str, num_channels: int, is_tetrode: bool) -> str:
+    """Resolve 'auto' to 'mad' on tetrodes / <12 channels, else 'coherence+psd'."""
+    if method != "auto":
+        return str(method)
+    return "mad" if (is_tetrode or num_channels < 12) else "coherence+psd"
+
+
+def _compute_analyzer_extensions(
+    sorting: si.BaseSorting,
+    rec_pre: si.BaseRecording,
+    analyzer_dir: Path,
+    max_spikes_per_unit: int,
+    similarity_method: str,
+    logger: logging.Logger,
+) -> tuple[si.SortingAnalyzer, pd.DataFrame | None, pd.DataFrame]:
+    """Create SortingAnalyzer and compute official waveforms, templates, PCs, template & quality metrics."""
+    with _si_numpy1_from_samples_compat():
+        analyzer = si.create_sorting_analyzer(
+            sorting=sorting,
+            recording=rec_pre,
+            format="binary_folder",
+            folder=str(analyzer_dir),
+            overwrite=True,
+        )
+        analyzer.compute("random_spikes", method="uniform", max_spikes_per_unit=int(max_spikes_per_unit))
+    analyzer.compute("waveforms", ms_before=1.0, ms_after=2.0)
+    analyzer.compute("templates")
+    analyzer.compute("noise_levels")
+    analyzer.compute("spike_amplitudes")
+    analyzer.compute("unit_locations")
+    analyzer.compute("principal_components", n_components=3, mode="by_channel_local")
+    analyzer.compute("template_similarity", method=str(similarity_method))
+
+    try:
+        analyzer.compute("amplitude_scalings")
+    except Exception as exc:
+        logger.warning(f"  amplitude_scalings computation skipped: {exc}")
+
+    tm_df: pd.DataFrame | None = None
+    try:
+        use_multi = rec_pre.get_num_channels() >= 10
+        if use_multi:
+            try:
+                tm_ext = analyzer.compute(
+                    "template_metrics",
+                    include_multi_channel_metrics=True,
+                    upsampling_factor=10,
+                )
+            except Exception:
+                tm_ext = analyzer.compute(
+                    "template_metrics",
+                    metric_names=get_single_channel_template_metric_names(),
+                    include_multi_channel_metrics=False,
+                    upsampling_factor=10,
+                )
+        else:
+            tm_ext = analyzer.compute(
+                "template_metrics",
+                metric_names=get_single_channel_template_metric_names(),
+                include_multi_channel_metrics=False,
+                upsampling_factor=10,
+            )
+        tm_df = tm_ext.get_data()
+    except Exception as exc:
+        logger.warning(f"  template_metrics computation skipped: {exc}")
+
+    try:
+        analyzer.compute("correlograms", window_ms=50.0, bin_ms=1.0)
+    except Exception as exc:
+        logger.warning(f"  correlograms computation skipped: {exc}")
+
+    try:
+        analyzer.compute("isi_histograms", window_ms=100.0, bin_ms=5.0)
+    except Exception as exc:
+        logger.warning(f"  isi_histograms computation skipped: {exc}")
+
+    qm_names = [
+        "num_spikes",
+        "firing_rate",
+        "presence_ratio",
+        "snr",
+        "isi_violation",
+        "rp_violation",
+        "amplitude_cutoff",
+        "amplitude_median",
+        "noise_cutoff",
+    ]
+    if float(rec_pre.get_total_duration()) >= 2.0:
+        qm_names.append("sliding_rp_violation")
+    if analyzer.has_extension("principal_components") and len(sorting.get_unit_ids()) >= 2:
+        qm_names.extend(["isolation_distance", "l_ratio"])
+
+    try:
+        qm_ext = analyzer.compute("quality_metrics", metric_names=qm_names)
+    except Exception:
+        qm_ext = analyzer.compute(
+            "quality_metrics",
+            metric_names=[
+                "num_spikes",
+                "firing_rate",
+                "isi_violation",
+                "rp_violation",
+                "amplitude_cutoff",
+                "presence_ratio",
+                "snr",
+            ],
+        )
+    return analyzer, tm_df, qm_ext.get_data()
+
+
+def _evaluate_auto_merge_continuous(
+    analyzer: si.SortingAnalyzer,
+    rec_pre: si.BaseRecording,
+    auto_merge_mode: str,
+    logger: logging.Logger,
+) -> tuple[list[dict], list[tuple]]:
+    """Run official spikeinterface.curation.compute_merge_unit_groups and format suggestions."""
+    if auto_merge_mode == "none" or len(analyzer.unit_ids) < 2:
+        return [], []
+
+    unit_ids = list(analyzer.unit_ids)
+    id_to_idx = {u: idx for idx, u in enumerate(unit_ids)}
+    n_spk_map = analyzer.sorting.count_num_spikes_per_unit()
+
+    unit_group_map: dict = {}
+    ch_groups = rec_pre.get_channel_groups()
+    if ch_groups is not None:
+        main_idx = analyzer.get_main_channels(outputs="index", with_dict=True)
+        for u, ch_i in main_idx.items():
+            unit_group_map[u] = int(ch_groups[int(ch_i)])
+
+    sim_ext = analyzer.get_extension("template_similarity")
+    sim_mat = sim_ext.get_data() if sim_ext is not None else None
+
+    presets = (
+        ("temporal_splits", "similarity_correlograms")
+        if auto_merge_mode in ("suggest", "both")
+        else (auto_merge_mode,)
+    )
+    rows: list[dict] = []
+    seen: set[tuple] = set()
+    adj: dict = {}
+
+    with _si_numpy1_from_samples_compat():
+        for preset in presets:
+            try:
+                groups, outs = scur.compute_merge_unit_groups(
+                    analyzer,
+                    preset=preset,
+                    resolve_graph=True,
+                    compute_needed_extensions=True,
+                    extra_outputs=True,
+                    force_copy=True,
+                )
+            except Exception as exc:
+                logger.warning(f"  Official auto_merge ({preset}) skipped: {exc}")
+                continue
+            tmpl_diff = outs.get("templates_diff")
+            pres_dist = outs.get("presence_distances")
+            for grp in groups:
+                g_list = list(grp)
+                for i in range(len(g_list)):
+                    for j in range(i + 1, len(g_list)):
+                        ua, ub = g_list[i], g_list[j]
+                        key = (str(ua), str(ub), preset)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        ia, ib = id_to_idx.get(ua), id_to_idx.get(ub)
+                        cos_v = float(sim_mat[ia, ib]) if (sim_mat is not None and ia is not None and ib is not None) else float("nan")
+                        td_v = float(tmpl_diff[ia, ib]) if (tmpl_diff is not None and ia is not None and ib is not None) else float("nan")
+                        pd_v = float(pres_dist[ia, ib]) if (pres_dist is not None and ia is not None and ib is not None) else float("nan")
+                        rows.append(
+                            {
+                                "cluster_a": str(ua),
+                                "cluster_b": str(ub),
+                                "si_unit_a": str(ua),
+                                "si_unit_b": str(ub),
+                                "tetrode": (unit_group_map.get(ua, 0) + 1) if unit_group_map else 0,
+                                "preset": preset,
+                                "cos_sim": round(cos_v, 4) if np.isfinite(cos_v) else "",
+                                "template_diff": round(td_v, 4) if np.isfinite(td_v) else "",
+                                "presence_dist_s": round(pd_v, 2) if np.isfinite(pd_v) else "",
+                                "n_spikes_a": int(n_spk_map.get(ua, 0)),
+                                "n_spikes_b": int(n_spk_map.get(ub, 0)),
+                                "status": "suggested",
+                            }
+                        )
+                        adj.setdefault(ua, set()).add(ub)
+                        adj.setdefault(ub, set()).add(ua)
+
+    visited: set = set()
+    merge_groups: list[tuple] = []
+    for node in unit_ids:
+        if node in visited or node not in adj:
+            continue
+        comp: list = []
+        stack = [node]
+        visited.add(node)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in adj.get(cur, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        if len(comp) >= 2:
+            merge_groups.append(tuple(comp))
+    return rows, merge_groups
+
+
+_BOMBCELL_TO_PHY = {
+    "good": "good",
+    "mua": "mua",
+    "noise": "noise",
+    "non_soma": "mua",
+    "non-soma": "mua",
+    "non_somatic": "mua",
+    "non-somatic": "mua",
+}
+
+_UNITREFINE_TO_PHY = {
+    "good": "good",
+    "sua": "good",
+    "mua": "mua",
+    "noise": "noise",
+}
+
+
+def _label_units_official(
+    qm_df: pd.DataFrame,
+    analyzer: si.SortingAnalyzer,
+    curation_method: str,
+    qc_preset: str,
+    qc_max_isi: float,
+    qc_max_amp_cutoff: float,
+    qc_min_presence: float,
+    qc_min_snr: float,
+    curation_thresholds_file: str | None = None,
+    unitrefine_noise_model: str | None = None,
+    unitrefine_sua_mua_model: str | None = None,
+) -> pd.DataFrame:
+    """Apply official spikeinterface.curation unit labeling."""
+    qm_df = qm_df.copy()
+    if len(qm_df) == 0:
+        qm_df["group"] = pd.Series(dtype=str)
+        return qm_df
+
+    if curation_method == "none":
+        qm_df["group"] = "unsorted"
+        return qm_df
+
+    if curation_method == "bombcell":
+        if curation_thresholds_file:
+            th: dict | str = curation_thresholds_file
+        else:
+            th = scur.bombcell_get_default_thresholds()
+            if "sliding_rp_violation" not in qm_df.columns or not qm_df["sliding_rp_violation"].notna().any():
+                th["mua"].pop("sliding_rp_violation", None)
+                if "rp_contamination" in qm_df.columns:
+                    th["mua"]["rp_contamination"] = {"greater": None, "less": 0.1}
+        bc_df = scur.bombcell_label_units(sorting_analyzer=analyzer, thresholds=th)
+        bc_col = "bombcell_label" if "bombcell_label" in bc_df.columns else ("label" if "label" in bc_df.columns else bc_df.columns[0])
+        raw_labels = bc_df[bc_col].reindex(qm_df.index).fillna("mua").astype(str)
+        qm_df["bombcell_label"] = raw_labels
+        qm_df["group"] = raw_labels.map(lambda x: _BOMBCELL_TO_PHY.get(x.lower(), "mua")).astype(str)
+        return qm_df
+
+    if curation_method == "unitrefine":
+        if not unitrefine_noise_model and not unitrefine_sua_mua_model:
+            raise ValueError("curation_method='unitrefine' requires --unitrefine-noise-model or --unitrefine-sua-mua-model.")
+        ur_df = scur.unitrefine_label_units(
+            sorting_analyzer=analyzer,
+            noise_neural_classifier=unitrefine_noise_model,
+            sua_mua_classifier=unitrefine_sua_mua_model,
+        )
+        raw_labels = ur_df["unitrefine_label"].reindex(qm_df.index).fillna("mua").astype(str)
+        qm_df["unitrefine_label"] = raw_labels
+        qm_df["group"] = raw_labels.map(lambda x: _UNITREFINE_TO_PHY.get(x.lower(), "mua")).astype(str)
+        return qm_df
+
+    if curation_thresholds_file:
+        lbl_df = scur.threshold_metrics_label_units(
+            metrics=qm_df,
+            thresholds=curation_thresholds_file,
+            pass_label="good",
+            fail_label="mua",
+            operator="and",
+            nan_policy="fail",
+            column_name="group",
+        )
+        qm_df["group"] = lbl_df["group"].reindex(qm_df.index).fillna("mua").astype(str)
+        return qm_df
+
+    if qc_preset == "ibl":
+        use_sl = "sliding_rp_violation" in qm_df.columns and qm_df["sliding_rp_violation"].notna().any()
+        th_ibl: dict = {}
+        if "amplitude_median" in qm_df.columns:
+            th_ibl["amplitude_median"] = {"greater": 50.0, "less": None, "abs": True}
+        if use_sl:
+            th_ibl["sliding_rp_violation"] = {"greater": None, "less": 0.1}
+        elif "rp_contamination" in qm_df.columns:
+            th_ibl["rp_contamination"] = {"greater": None, "less": 0.1}
+        if th_ibl:
+            lbl_df = scur.threshold_metrics_label_units(
+                metrics=qm_df,
+                thresholds=th_ibl,
+                pass_label="good",
+                fail_label="mua",
+                operator="and",
+                nan_policy="ignore",
+                column_name="group",
+            )
+            base_grp = lbl_df["group"].reindex(qm_df.index).fillna("mua").astype(str)
+        else:
+            base_grp = pd.Series("good", index=qm_df.index, dtype=str)
+        if "noise_cutoff" in qm_df.columns and "noise_ratio" in qm_df.columns:
+            out_grp = []
+            for uid in qm_df.index:
+                ok = str(base_grp.loc[uid]) == "good"
+                if ok:
+                    nc_v = qm_df.loc[uid, "noise_cutoff"]
+                    nc_r = qm_df.loc[uid, "noise_ratio"]
+                    if np.isfinite(nc_v) or np.isfinite(nc_r):
+                        ok = bool((np.isfinite(nc_v) and nc_v <= 5.0) or (np.isfinite(nc_r) and nc_r <= 0.1))
+                out_grp.append("good" if ok else "mua")
+            qm_df["group"] = out_grp
+        else:
+            qm_df["group"] = base_grp
+        return qm_df
+
+    isi_col = "isi_violations_ratio" if "isi_violations_ratio" in qm_df.columns else "isi_violation"
+    if qc_preset == "allen":
+        thresholds = {
+            "presence_ratio": {"greater": 0.9, "less": None},
+            isi_col: {"greater": None, "less": 0.5},
+            "amplitude_cutoff": {"greater": None, "less": 0.1},
+        }
+        nan_pol = "ignore"
+    else:
+        thresholds = {
+            isi_col: {"less": float(qc_max_isi)},
+            "amplitude_cutoff": {"less": float(qc_max_amp_cutoff)},
+            "presence_ratio": {"greater": float(qc_min_presence)},
+        }
+        if "snr" in qm_df.columns:
+            thresholds["snr"] = {"greater": float(qc_min_snr)}
+        nan_pol = "fail"
+    lbl_df = scur.threshold_metrics_label_units(
+        metrics=qm_df,
+        thresholds=thresholds,
+        pass_label="good",
+        fail_label="mua",
+        operator="and",
+        nan_policy=nan_pol,
+        column_name="group",
+    )
+    qm_df["group"] = lbl_df["group"].reindex(qm_df.index).fillna("mua").astype(str)
+    return qm_df
+
+
 def run_silicon_sorting_pipeline(
     data_path: str | Path,
     output_dir: str | Path,
@@ -505,6 +893,7 @@ def run_silicon_sorting_pipeline(
     probe_pitch: float = 20.0,
     probe_file: str | None = None,
     sorter: str = "kilosort4",
+    group_by_shank: bool | None = None,
     nblocks: int = 1,
     sampling_frequency: float | None = None,
     stream_id: str | None = None,
@@ -512,15 +901,22 @@ def run_silicon_sorting_pipeline(
     gain_to_uv: float | None = None,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    filter_type: str = "bandpass",
     freq_min: float = 300.0,
     freq_max: float = 6000.0,
     notch_freq: float | None = None,
     notch_q: float = 30.0,
     apply_phase_shift: bool = False,
+    artifact_removal: str = "none",
     skip_bad_channel_detection: bool = False,
+    bad_channel_method: str = "auto",
+    max_bad_channel_fraction: float = 0.5,
+    allow_high_bad_fraction: bool = False,
     remove_channels: str | None = None,
-    car_mode: str = "global",
-    car_operator: str = "median",
+    denoising: str = "cmr",
+    car_mode: str | None = None,
+    car_operator: str | None = None,
+    motion_preset: str = "none",
     cache_preprocessed: bool = False,
     n_jobs: int = 1,
     chunk_duration: str = "1s",
@@ -528,8 +924,12 @@ def run_silicon_sorting_pipeline(
     ks4_th_learned: float = 8.0,
     ks4_batch_size: int = 60000,
     ks4_dmin: float | None = None,
+    ks4_dminx: float | None = None,
+    ks4_whitening_range: int | None = None,
+    ks4_nearest_chans: int | None = None,
+    ks4_max_channel_distance: float | None = None,
     ks4_artifact_threshold: float | None = None,
-    ks4_templates_from_data: bool = True,
+    ks4_templates_from_data: bool | None = None,
     ms5_scheme: str = "2",
     detect_sign: int = -1,
     detect_threshold: float | None = None,
@@ -542,13 +942,24 @@ def run_silicon_sorting_pipeline(
     tdc2_motion_preset: str = "dredge_fast",
     tdc2_n_peaks_per_channel: int = 5000,
     tdc2_min_firing_rate: float = 0.1,
+    sc2_motion_correction: bool = False,
+    lupin_motion_correction: bool = False,
     remove_duplicated_spikes: bool = False,
     duplicate_censored_ms: float = 0.3,
-    max_spikes_per_unit: int = 300,
+    remove_redundant_units: bool = False,
+    redundant_threshold: float = 0.9,
+    max_spikes_per_unit: int = 500,
+    similarity_method: str = "l1",
+    auto_merge_mode: str = "suggest",
+    curation_method: str = "bombcell",
+    qc_preset: str = "allen",
     qc_max_isi: float = 0.5,
     qc_max_amp_cutoff: float = 0.1,
     qc_min_presence: float = 0.8,
     qc_min_snr: float = 2.0,
+    curation_thresholds_file: str | None = None,
+    unitrefine_noise_model: str | None = None,
+    unitrefine_sua_mua_model: str | None = None,
     apply_auto_groups: bool = True,
     copy_binary: bool = True,
     add_waveforms: bool = True,
@@ -559,15 +970,18 @@ def run_silicon_sorting_pipeline(
     output_dir = Path(output_dir).resolve()
     logger = setup_logging(output_dir)
 
+    eff_denoising = _resolve_legacy_denoising(denoising, car_mode, car_operator)
+    eff_group_by_shank = False if group_by_shank is None else bool(group_by_shank)
+
     si.set_global_job_kwargs(n_jobs=int(n_jobs), chunk_duration=str(chunk_duration), progress_bar=True)
 
     logger.info("=" * 70)
-    logger.info("  SILICON PROBE SPIKE SORTING PIPELINE (OFFICIAL KS4 / MS5 / TDC2)")
+    logger.info("  SILICON PROBE SPIKE SORTING PIPELINE (OFFICIAL 5-SORTER SUITE)")
     logger.info("=" * 70)
     logger.info(f"  Data Path         : {data_path}")
     logger.info(f"  Output Directory  : {output_dir}")
-    logger.info(f"  Sorter Engine     : {sorter}")
-    logger.info(f"  Drift Blocks      : {nblocks} (rigid/non-rigid drift correction for silicon probes)")
+    logger.info(f"  Sorter Engine     : {sorter} (group_by_shank={eff_group_by_shank})")
+    logger.info(f"  Drift Blocks      : {nblocks} | Motion Preset: {motion_preset}")
     logger.info(f"  Global Job Kwargs : n_jobs={n_jobs}, chunk_duration={chunk_duration}")
 
     # 1. Load Data
@@ -619,8 +1033,11 @@ def run_silicon_sorting_pipeline(
         rec.set_property("shank_id", probe.shank_ids)
     logger.info(f"  Attached probe with {probe.get_contact_count()} contacts (pitch: {probe_pitch} um).")
 
-    # 3. Preprocessing (Phase Shift -> Notch -> Bandpass -> Channel Check -> CAR/CMR)
-    logger.info(f"--- Stage 3: AP Preprocessing (Bandpass {freq_min}-{freq_max} Hz + Channel Check + CAR={car_mode}/{car_operator}) ---")
+    # 3. Preprocessing
+    eff_bad_method = _resolve_bad_channel_method(bad_channel_method, rec.get_num_channels(), is_tetrode=False)
+    logger.info(
+        f"--- Stage 3: AP Preprocessing (filter={filter_type}, bad_ch={eff_bad_method}, denoising={eff_denoising}, motion={motion_preset}) ---"
+    )
     if rec.dtype.kind == "u":
         logger.info(f"  Detected unsigned recording dtype ({rec.dtype}). Converting to signed int16 via unsigned_to_signed.")
         rec = si.unsigned_to_signed(rec)
@@ -637,9 +1054,26 @@ def run_silicon_sorting_pipeline(
         rec_work = si.notch_filter(rec_work, freq=float(notch_freq), q=float(notch_q))
         logger.info(f"  Applied notch filter at {notch_freq} Hz (Q={notch_q}).")
 
-    rec_bp = si.bandpass_filter(rec_work, freq_min=float(freq_min), freq_max=float(freq_max))
-    rec_clean = rec_bp
+    if filter_type == "bandpass":
+        rec_bp = si.bandpass_filter(rec_work, freq_min=float(freq_min), freq_max=float(freq_max))
+    elif filter_type == "highpass":
+        rec_bp = si.highpass_filter(rec_work, freq_min=float(freq_min))
+    else:
+        rec_bp = rec_work
 
+    if artifact_removal != "none":
+        try:
+            art_kwargs = {"mode": "cubic"} if artifact_removal == "envelope" else {}
+            rec_bp = si.detect_and_remove_artifacts(
+                rec_bp,
+                method=artifact_removal,
+                artifact_method_kwargs=art_kwargs,
+            )
+            logger.info(f"  Applied artifact removal (method={artifact_removal}).")
+        except Exception as exc:
+            logger.warning(f"  Artifact removal ({artifact_removal}) skipped: {exc}")
+
+    rec_clean = rec_bp
     if remove_channels:
         manual_bad = _parse_channel_selection(rec_clean, remove_channels)
         if manual_bad:
@@ -648,23 +1082,52 @@ def run_silicon_sorting_pipeline(
 
     if not skip_bad_channel_detection:
         try:
-            bad_channel_ids, _ = si.detect_bad_channels(rec_clean)
-            if len(bad_channel_ids) > 0:
-                logger.warning(f"  Detected {len(bad_channel_ids)} bad channel(s): {bad_channel_ids}. Removing before referencing.")
+            bad_channel_ids, _ = si.detect_bad_channels(rec_clean, method=eff_bad_method)
+            n_bad = len(bad_channel_ids)
+            if n_bad > 0:
+                bad_frac = n_bad / max(1, rec_clean.get_num_channels())
+                if bad_frac > float(max_bad_channel_fraction) and not allow_high_bad_fraction:
+                    raise RuntimeError(
+                        f"Bad channel fraction {bad_frac:.1%} ({n_bad}/{rec_clean.get_num_channels()}) "
+                        f"exceeds max_bad_channel_fraction={max_bad_channel_fraction:.1%}. "
+                        f"Pass --allow-high-bad-fraction or --skip-bad-channel-detection to override."
+                    )
+                logger.warning(f"  Detected {n_bad} bad channel(s) via {eff_bad_method}: {bad_channel_ids}. Removing.")
                 rec_clean = rec_clean.remove_channels(bad_channel_ids)
             else:
-                logger.info("  Zero bad channels detected. Retaining all channels.")
+                logger.info(f"  Zero bad channels detected (method={eff_bad_method}).")
+        except RuntimeError:
+            raise
         except Exception as e:
             logger.debug(f"  Automatic bad channel detection skipped: {e}")
     else:
         logger.info("  Automatic bad channel detection skipped (--skip-bad-channel-detection).")
 
-    if car_mode == "none":
+    if eff_denoising == "none":
         rec_pre = rec_clean
-        logger.info("  Common referencing disabled (--car-mode none).")
+        logger.info("  Common referencing disabled (denoising=none).")
+    elif eff_denoising == "destripe":
+        try:
+            from spikeinterface.preprocessing import highpass_spatial_filter
+            rec_pre = highpass_spatial_filter(rec_clean)
+            logger.info("  Applied IBL spatial destriping (highpass_spatial_filter).")
+        except Exception as exc:
+            logger.warning(f"  highpass_spatial_filter unavailable ({exc}); falling back to global CMR.")
+            rec_pre = si.common_reference(rec_clean, reference="global", operator="median")
+    elif eff_denoising in ("cmr", "car"):
+        op = "median" if eff_denoising == "cmr" else "average"
+        rec_pre = si.common_reference(rec_clean, reference="global", operator=op)
+        logger.info(f"  Common Reference configured: reference=global, operator={op}.")
+    elif eff_denoising in ("local_cmr", "local_car"):
+        op = "median" if eff_denoising == "local_cmr" else "average"
+        rec_pre = si.common_reference(rec_clean, reference="local", operator=op)
+        logger.info(f"  Common Reference configured: reference=local, operator={op}.")
     else:
-        rec_pre = si.common_reference(rec_clean, reference=car_mode, operator=car_operator)
-        logger.info(f"  Common Reference configured: reference={car_mode}, operator={car_operator}.")
+        raise ValueError(f"Unsupported denoising mode: {eff_denoising}")
+
+    if motion_preset != "none":
+        logger.info(f"  Applying official SpikeInterface motion correction (preset={motion_preset})...")
+        rec_pre = si.correct_motion(rec_pre, preset=str(motion_preset))
 
     if cache_preprocessed:
         cache_dir = output_dir / "preprocessed_cache"
@@ -678,28 +1141,47 @@ def run_silicon_sorting_pipeline(
     if sorter == "kilosort4":
         if torch is None or not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available. Kilosort 4 requires PyTorch with an NVIDIA GPU.")
-        ks4_params = {
+        ks4_params: dict = {
             "nblocks": int(nblocks),
             "batch_size": int(ks4_batch_size),
             "Th_universal": float(ks4_th_universal),
             "Th_learned": float(ks4_th_learned),
-            "do_CAR": False,  # Stage 3 already handles common referencing; avoid double CAR
-            "templates_from_data": bool(ks4_templates_from_data),
+            "do_CAR": False,
+            "templates_from_data": True if ks4_templates_from_data is None else bool(ks4_templates_from_data),
         }
         if ks4_dmin is not None:
             ks4_params["dmin"] = float(ks4_dmin)
+        if ks4_dminx is not None:
+            ks4_params["dminx"] = float(ks4_dminx)
+        if ks4_whitening_range is not None:
+            ks4_params["whitening_range"] = int(ks4_whitening_range)
+        if ks4_nearest_chans is not None:
+            ks4_params["nearest_chans"] = int(ks4_nearest_chans)
+        if ks4_max_channel_distance is not None:
+            ks4_params["max_channel_distance"] = float(ks4_max_channel_distance)
         if ks4_artifact_threshold is not None:
             ks4_params["artifact_threshold"] = float(ks4_artifact_threshold)
 
         with _si_numpy1_from_samples_compat():
-            sorting = si.run_sorter(
-                sorter_name="kilosort4",
-                recording=rec_pre,
-                folder=str(sorter_work_dir),
-                remove_existing_folder=True,
-                verbose=True,
-                **ks4_params,
-            )
+            if eff_group_by_shank and rec_pre.get_property("group") is not None:
+                sorting = si.run_sorter_by_property(
+                    sorter_name="kilosort4",
+                    recording=rec_pre,
+                    grouping_property="group",
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **ks4_params,
+                )
+            else:
+                sorting = si.run_sorter(
+                    sorter_name="kilosort4",
+                    recording=rec_pre,
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **ks4_params,
+                )
     elif sorter == "mountainsort5":
         eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.5
         ms5_params = {
@@ -714,16 +1196,26 @@ def run_silicon_sorting_pipeline(
         if str(ms5_scheme) == "3":
             ms5_params["scheme3_block_duration_sec"] = int(ms5_scheme3_block_duration_sec)
         with _si_numpy1_from_samples_compat():
-            sorting = si.run_sorter(
-                sorter_name="mountainsort5",
-                recording=rec_pre,
-                folder=str(sorter_work_dir),
-                remove_existing_folder=True,
-                verbose=True,
-                **ms5_params,
-            )
+            if eff_group_by_shank and rec_pre.get_property("group") is not None:
+                sorting = si.run_sorter_by_property(
+                    sorter_name="mountainsort5",
+                    recording=rec_pre,
+                    grouping_property="group",
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **ms5_params,
+                )
+            else:
+                sorting = si.run_sorter(
+                    sorter_name="mountainsort5",
+                    recording=rec_pre,
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **ms5_params,
+                )
     elif sorter == "tridesclous2":
-        # Tridesclous 2 official CPU pipeline (Samuel Garcia / SpikeInterface)
         eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.0
         eff_peak_sign = (
             str(tdc2_peak_sign)
@@ -744,22 +1236,85 @@ def run_silicon_sorting_pipeline(
             "n_pca_features": 6,
             "template_sparsify_threshold": 1.5,
             "min_firing_rate": float(tdc2_min_firing_rate),
-            "save_array": False,  # Avoids zarr>=3 incompatibility in SI 0.105 while still saving final sorting
+            "save_array": False,
         }
         tdc2_rec = rec_clean if tdc2_motion_correction else rec_pre
-        logger.info(
-            f"  Running Tridesclous 2 (Official SpikeInterface SVD + Peeler, "
-            f"peak_sign={eff_peak_sign}, motion_correction={tdc2_motion_correction})..."
-        )
         with _si_numpy1_from_samples_compat():
-            sorting = si.run_sorter(
-                sorter_name="tridesclous2",
-                recording=tdc2_rec,
-                folder=str(sorter_work_dir),
-                remove_existing_folder=True,
-                verbose=True,
-                **tdc2_params,
-            )
+            if eff_group_by_shank and tdc2_rec.get_property("group") is not None:
+                sorting = si.run_sorter_by_property(
+                    sorter_name="tridesclous2",
+                    recording=tdc2_rec,
+                    grouping_property="group",
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **tdc2_params,
+                )
+            else:
+                sorting = si.run_sorter(
+                    sorter_name="tridesclous2",
+                    recording=tdc2_rec,
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **tdc2_params,
+                )
+    elif sorter == "spykingcircus2":
+        eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.0
+        sc2_params = {
+            "apply_preprocessing": bool(sc2_motion_correction),
+            "apply_motion_correction": bool(sc2_motion_correction),
+            "detection": {"detect_threshold": eff_thresh},
+        }
+        sc2_rec = rec_clean if sc2_motion_correction else rec_pre
+        with _si_numpy1_from_samples_compat():
+            if eff_group_by_shank and sc2_rec.get_property("group") is not None:
+                sorting = si.run_sorter_by_property(
+                    sorter_name="spykingcircus2",
+                    recording=sc2_rec,
+                    grouping_property="group",
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **sc2_params,
+                )
+            else:
+                sorting = si.run_sorter(
+                    sorter_name="spykingcircus2",
+                    recording=sc2_rec,
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **sc2_params,
+                )
+    elif sorter == "lupin":
+        eff_thresh = float(detect_threshold) if detect_threshold is not None else 5.0
+        lupin_params = {
+            "apply_preprocessing": bool(lupin_motion_correction),
+            "apply_motion_correction": bool(lupin_motion_correction),
+            "detection": {"detect_threshold": eff_thresh},
+        }
+        lupin_rec = rec_clean if lupin_motion_correction else rec_pre
+        with _si_numpy1_from_samples_compat():
+            if eff_group_by_shank and lupin_rec.get_property("group") is not None:
+                sorting = si.run_sorter_by_property(
+                    sorter_name="lupin",
+                    recording=lupin_rec,
+                    grouping_property="group",
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **lupin_params,
+                )
+            else:
+                sorting = si.run_sorter(
+                    sorter_name="lupin",
+                    recording=lupin_rec,
+                    folder=str(sorter_work_dir),
+                    remove_existing_folder=True,
+                    verbose=True,
+                    **lupin_params,
+                )
     else:
         raise ValueError(f"Unknown sorter: {sorter}")
 
@@ -770,6 +1325,22 @@ def run_silicon_sorting_pipeline(
                 sorting, censored_period_ms=float(duplicate_censored_ms), method="keep_first"
             )
             logger.info(f"  Removed duplicated spikes within {duplicate_censored_ms} ms.")
+        if remove_redundant_units and len(sorting.get_unit_ids()) > 1:
+            try:
+                tmp_an = si.create_sorting_analyzer(sorting=sorting, recording=rec_pre, format="memory")
+                tmp_an.compute("random_spikes", method="uniform", max_spikes_per_unit=100)
+                tmp_an.compute("templates", ms_before=1.0, ms_after=2.0)
+                cleaned = scur.remove_redundant_units(
+                    tmp_an,
+                    duplicate_threshold=float(redundant_threshold),
+                    remove_strategy="minimum_shift",
+                )
+                n_b, n_a = len(sorting.get_unit_ids()), len(cleaned.get_unit_ids())
+                sorting = cleaned
+                if n_b != n_a:
+                    logger.info(f"  Removed {n_b - n_a} redundant unit(s) (threshold={redundant_threshold}).")
+            except Exception as exc:
+                logger.warning(f"  remove_redundant_units skipped: {exc}")
 
     unit_ids = sorting.get_unit_ids()
     logger.info(f"  {sorter} sorting completed! Total units found: {len(unit_ids)}")
@@ -778,20 +1349,28 @@ def run_silicon_sorting_pipeline(
         "probe_type": probe_type,
         "probe_pitch": probe_pitch,
         "probe_file": probe_file,
+        "group_by_shank": eff_group_by_shank,
         "stream_id": stream_id,
         "binary_dtype": binary_dtype,
         "gain_to_uv": gain_to_uv,
         "start_sec": start_sec,
         "end_sec": end_sec,
+        "filter_type": filter_type,
         "freq_min": freq_min,
         "freq_max": freq_max,
         "notch_freq": notch_freq,
         "notch_q": notch_q,
         "apply_phase_shift": apply_phase_shift,
+        "artifact_removal": artifact_removal,
         "skip_bad_channel_detection": skip_bad_channel_detection,
+        "bad_channel_method": eff_bad_method,
+        "max_bad_channel_fraction": max_bad_channel_fraction,
+        "allow_high_bad_fraction": allow_high_bad_fraction,
         "remove_channels": remove_channels,
+        "denoising": eff_denoising,
         "car_mode": car_mode,
         "car_operator": car_operator,
+        "motion_preset": motion_preset,
         "cache_preprocessed": cache_preprocessed,
         "n_jobs": n_jobs,
         "chunk_duration": chunk_duration,
@@ -804,9 +1383,17 @@ def run_silicon_sorting_pipeline(
         "tdc2_motion_preset": tdc2_motion_preset,
         "tdc2_n_peaks_per_channel": tdc2_n_peaks_per_channel,
         "tdc2_min_firing_rate": tdc2_min_firing_rate,
+        "sc2_motion_correction": sc2_motion_correction,
+        "lupin_motion_correction": lupin_motion_correction,
         "remove_duplicated_spikes": remove_duplicated_spikes,
         "duplicate_censored_ms": duplicate_censored_ms,
+        "remove_redundant_units": remove_redundant_units,
+        "redundant_threshold": redundant_threshold,
         "max_spikes_per_unit": max_spikes_per_unit,
+        "similarity_method": similarity_method,
+        "auto_merge_mode": auto_merge_mode,
+        "curation_method": curation_method,
+        "qc_preset": qc_preset,
         "apply_auto_groups": apply_auto_groups,
         "copy_binary": copy_binary,
         "add_waveforms": add_waveforms,
@@ -826,79 +1413,79 @@ def run_silicon_sorting_pipeline(
             "n_units": 0,
             "good_units": 0,
             "mua_units": 0,
+            "noise_units": 0,
             "parameters": metadata_params,
         }
         with open(output_dir / "sorting_metadata.json", "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)
         return output_dir
 
-    # 5. SortingAnalyzer & Quality Metrics
-    logger.info("--- Stage 5: Computing Waveforms, Templates, PCs & Metrics ---")
+    # 5. SortingAnalyzer & Official Metrics + Auto-Merge
+    logger.info("--- Stage 5: Computing Waveforms, Templates, PCs, Metrics & Auto-Merge ---")
     analyzer_dir = output_dir / "sorting_analyzer"
-    analyzer = si.create_sorting_analyzer(
+    analyzer, tm_df, qm_df = _compute_analyzer_extensions(
         sorting=sorting,
-        recording=rec_pre,
-        format="binary_folder",
-        folder=str(analyzer_dir),
-        overwrite=True,
+        rec_pre=rec_pre,
+        analyzer_dir=analyzer_dir,
+        max_spikes_per_unit=max_spikes_per_unit,
+        similarity_method=similarity_method,
+        logger=logger,
     )
 
-    analyzer.compute("random_spikes", method="uniform", max_spikes_per_unit=int(max_spikes_per_unit))
-    analyzer.compute("waveforms", ms_before=1.0, ms_after=2.0)
-    analyzer.compute("templates")
-    analyzer.compute("noise_levels")
-    analyzer.compute("spike_amplitudes")
-    analyzer.compute("unit_locations")
-    analyzer.compute("principal_components", n_components=3, mode="by_channel_local")
-    analyzer.compute("template_similarity", method="cosine")
-
-    tm_df = None
-    try:
-        tm_ext = analyzer.compute(
-            "template_metrics",
-            metric_names=["peak_to_trough_duration", "half_width", "repolarization_slope", "recovery_slope"],
+    merge_rows, merge_groups = _evaluate_auto_merge_continuous(
+        analyzer=analyzer,
+        rec_pre=rec_pre,
+        auto_merge_mode=auto_merge_mode,
+        logger=logger,
+    )
+    if auto_merge_mode not in ("none", "suggest") and merge_groups:
+        n_before = len(sorting.get_unit_ids())
+        with _si_numpy1_from_samples_compat():
+            sorting = scur.MergeUnitsSorting(sorting, units_to_merge=merge_groups)
+        analyzer, tm_df, qm_df = _compute_analyzer_extensions(
+            sorting=sorting,
+            rec_pre=rec_pre,
+            analyzer_dir=analyzer_dir,
+            max_spikes_per_unit=max_spikes_per_unit,
+            similarity_method=similarity_method,
+            logger=logger,
         )
-        tm_df = tm_ext.get_data()
-    except Exception as e:
-        logger.warning(f"  template_metrics computation skipped: {e}")
+        for mr in merge_rows:
+            mr["status"] = "merged"
+        auto_merge_log = {
+            "auto_merge_mode": auto_merge_mode,
+            "merged_groups": [[str(u) for u in g] for g in merge_groups],
+            "n_units_before": n_before,
+            "n_units_after": len(sorting.get_unit_ids()),
+        }
+        (output_dir / "auto_merge_log.json").write_text(json.dumps(auto_merge_log, indent=2), encoding="utf-8")
+        logger.info(f"  Applied official auto_merge ({auto_merge_mode}): {n_before} -> {len(sorting.get_unit_ids())} units.")
 
-    try:
-        analyzer.compute("correlograms", window_ms=50.0, bin_ms=1.0)
-    except Exception as e:
-        logger.warning(f"  correlograms computation skipped: {e}")
-
-    qm_ext = analyzer.compute(
-        "quality_metrics",
-        metric_names=[
-            "num_spikes",
-            "firing_rate",
-            "isi_violation",
-            "rp_violation",
-            "amplitude_cutoff",
-            "presence_ratio",
-            "snr",
-        ],
+    # 6. Official Curation
+    logger.info(f"--- Stage 6: Official Quality Curation ({curation_method}, preset={qc_preset}) ---")
+    qm_df = _label_units_official(
+        qm_df=qm_df,
+        analyzer=analyzer,
+        curation_method=curation_method,
+        qc_preset=qc_preset,
+        qc_max_isi=qc_max_isi,
+        qc_max_amp_cutoff=qc_max_amp_cutoff,
+        qc_min_presence=qc_min_presence,
+        qc_min_snr=qc_min_snr,
+        curation_thresholds_file=curation_thresholds_file,
+        unitrefine_noise_model=unitrefine_noise_model,
+        unitrefine_sua_mua_model=unitrefine_sua_mua_model,
     )
-    qm_df = qm_ext.get_data()
-
-    # 6. Automatic Curation
-    logger.info("--- Stage 6: Physiological Quality Curation ---")
-    isi_col = "isi_violation" if "isi_violation" in qm_df.columns else "isi_violations_ratio"
-    snr_series = qm_df["snr"] if "snr" in qm_df.columns else pd.Series(10.0, index=qm_df.index)
-    good_mask = (
-        (qm_df[isi_col] < float(qc_max_isi))
-        & (qm_df["amplitude_cutoff"] < float(qc_max_amp_cutoff))
-        & (qm_df["presence_ratio"] > float(qc_min_presence))
-        & (snr_series > float(qc_min_snr))
-    )
-    labels = np.where(good_mask, "good", "mua")
-    qm_df["group"] = labels
     qm_df.to_csv(output_dir / "curation_report.csv")
 
+    labels = qm_df["group"].to_numpy()
     good_count = int(np.sum(labels == "good"))
     mua_count = int(np.sum(labels == "mua"))
-    logger.info(f"  Single Units (Good): {good_count} / {len(unit_ids)}")
-    logger.info(f"  Multi-Units (MUA)  : {mua_count} / {len(unit_ids)}")
+    noise_count = int(np.sum(labels == "noise"))
+    logger.info(f"  Single Units (Good): {good_count} / {len(qm_df)}")
+    logger.info(f"  Multi-Units (MUA)  : {mua_count} / {len(qm_df)}")
+    if noise_count > 0:
+        logger.info(f"  Noise Units        : {noise_count} / {len(qm_df)}")
 
     # 7. Complete Phy Export
     logger.info("--- Stage 7: Exporting Complete Dataset to Phy ---")
@@ -915,13 +1502,39 @@ def run_silicon_sorting_pipeline(
         verbose=True,
     )
 
-    _write_phy_cluster_groups_and_summary(
+    summary_df = _write_phy_cluster_groups_and_summary(
         phy_dir=phy_dir,
         output_dir=output_dir,
         qm_df=qm_df,
         tm_df=tm_df,
         apply_auto_groups=bool(apply_auto_groups),
     )
+
+    si_to_phy = {str(row["si_unit_id"]): int(row["cluster_id"]) for _, row in summary_df.iterrows()}
+    with open(phy_dir / "auto_merge_suggestions.tsv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, delimiter="\t")
+        w.writerow([
+            "cluster_a", "cluster_b", "tetrode", "preset",
+            "cos_sim", "template_diff", "presence_dist_s",
+            "n_spikes_a", "n_spikes_b", "status",
+        ])
+        for mr in merge_rows:
+            raw_a = str(mr.get("si_unit_a", mr.get("cluster_a", "")))
+            raw_b = str(mr.get("si_unit_b", mr.get("cluster_b", "")))
+            ca = si_to_phy.get(raw_a)
+            cb = si_to_phy.get(raw_b)
+            if mr.get("status") == "merged":
+                out_a = ca if ca is not None else raw_a
+                out_b = cb if cb is not None else raw_b
+            else:
+                if ca is None or cb is None or ca == cb:
+                    continue
+                out_a, out_b = min(ca, cb), max(ca, cb)
+            w.writerow([
+                out_a, out_b, mr.get("tetrode", 0), mr.get("preset", ""),
+                mr.get("cos_sim", ""), mr.get("template_diff", ""), mr.get("presence_dist_s", ""),
+                mr.get("n_spikes_a", 0), mr.get("n_spikes_b", 0), mr.get("status", "suggested"),
+            ])
 
     shanks = rec_pre.get_property("shank_id")
     if shanks is None:
@@ -941,9 +1554,10 @@ def run_silicon_sorting_pipeline(
         "sampling_frequency_hz": fs,
         "num_channels": int(rec_pre.get_num_channels()),
         "duration_sec": float(rec_pre.get_total_duration()),
-        "n_units": int(len(unit_ids)),
+        "n_units": int(len(qm_df)),
         "good_units": good_count,
         "mua_units": mua_count,
+        "noise_units": noise_count,
         "parameters": metadata_params,
     }
     with open(output_dir / "sorting_metadata.json", "w", encoding="utf-8") as f:
@@ -963,7 +1577,7 @@ def run_silicon_sorting_pipeline(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Official Spike Sorting Pipeline for High-Density Silicon Probes (Kilosort 4 / MountainSort 5 / Tridesclous 2).",
+        description="Official Spike Sorting Pipeline for High-Density Silicon Probes (KS4 / MS5 / TDC2 / SC2 / Lupin).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -973,8 +1587,8 @@ def main() -> None:
     io_grp.add_argument("--data-format", type=str, default="auto", help="Data format: auto, spikeglx, openephys, intan_rhd, intan_rhs, plexon, plexon2, neuralynx, binary.")
     io_grp.add_argument("--n-channels", type=int, default=None, help="Channel count (required only if format is binary).")
     io_grp.add_argument("--sampling-frequency", type=float, default=None, help="Sampling rate in Hz (required only for binary format).")
-    io_grp.add_argument("--stream-id", type=str, default=None, help="Stream identifier for multi-stream formats (e.g., Intan '0', SpikeGLX 'imec0.ap').")
-    io_grp.add_argument("--binary-dtype", type=str, default="int16", help="Sample data type for raw binary files (e.g., int16, uint16, float32).")
+    io_grp.add_argument("--stream-id", type=str, default=None, help="Stream identifier for multi-stream formats.")
+    io_grp.add_argument("--binary-dtype", type=str, default="int16", help="Sample data type for raw binary files.")
     io_grp.add_argument("--gain-to-uv", type=float, default=None, help="Optional microvolt scaling factor for raw binary files.")
     io_grp.add_argument("--start-sec", type=float, default=None, help="Optional start time (seconds) for sub-range sorting.")
     io_grp.add_argument("--end-sec", type=float, default=None, help="Optional end time (seconds) for sub-range sorting.")
@@ -987,49 +1601,72 @@ def main() -> None:
     probe_grp.add_argument("--probe-file", type=str, default=None, help="Optional custom probe file (.json or .prb).")
 
     pre_grp = parser.add_argument_group("Preprocessing")
-    pre_grp.add_argument("--freq-min", type=float, default=300.0, help="Bandpass high-pass cutoff frequency (Hz).")
+    pre_grp.add_argument("--filter-type", type=str, default="bandpass", choices=["bandpass", "highpass", "none"], help="Temporal filter type.")
+    pre_grp.add_argument("--freq-min", type=float, default=300.0, help="Bandpass/highpass cutoff frequency (Hz).")
     pre_grp.add_argument("--freq-max", type=float, default=6000.0, help="Bandpass low-pass cutoff frequency (Hz).")
     pre_grp.add_argument("--notch-freq", type=float, default=None, help="Optional line-noise notch filter frequency in Hz (e.g., 50 or 60).")
     pre_grp.add_argument("--notch-q", type=float, default=30.0, help="Quality factor Q for --notch-freq filter.")
-    pre_grp.add_argument("--apply-phase-shift", action="store_true", default=False, help="Apply official SpikeInterface ADC inter-sample phase shift correction if available.")
+    pre_grp.add_argument("--apply-phase-shift", action="store_true", default=False, help="Apply official SpikeInterface ADC inter-sample phase shift correction.")
+    pre_grp.add_argument("--artifact-removal", type=str, default="none", choices=["none", "saturation", "envelope"], help="Optional artifact removal method.")
     pre_grp.add_argument("--skip-bad-channel-detection", action="store_true", default=False, help="Disable automatic si.detect_bad_channels() screening.")
-    pre_grp.add_argument("--remove-channels", type=str, default=None, help="Comma-separated channel IDs or 0-based indices to drop before referencing.")
-    pre_grp.add_argument("--car-mode", type=str, default="global", choices=["global", "local", "none"], help="Common referencing mode.")
-    pre_grp.add_argument("--car-operator", type=str, default="median", choices=["median", "average"], help="Common referencing operator.")
-    pre_grp.add_argument("--cache-preprocessed", action="store_true", default=False, help="Save preprocessed recording to binary disk before sorting (recommended for multi-hour recordings).")
+    pre_grp.add_argument("--bad-channel-method", type=str, default="auto", choices=["auto", "coherence+psd", "mad", "std", "neighborhood_r2"], help="Bad channel detection method.")
+    pre_grp.add_argument("--max-bad-channel-fraction", type=float, default=0.5, help="Circuit breaker: max fraction of bad channels before aborting.")
+    pre_grp.add_argument("--allow-high-bad-fraction", action="store_true", default=False, help="Override bad channel fraction circuit breaker.")
+    pre_grp.add_argument("--remove-channels", type=str, default=None, help="Comma-separated channel IDs or 0-based indices to drop.")
+    pre_grp.add_argument("--denoising", type=str, default="cmr", choices=["cmr", "car", "destripe", "local_cmr", "local_car", "none"], help="Common referencing / spatial destriping mode.")
+    pre_grp.add_argument("--car-mode", type=str, default=None, choices=["global", "local", "none"], help="Legacy alias for --denoising.")
+    pre_grp.add_argument("--car-operator", type=str, default=None, choices=["median", "average", "mean"], help="Legacy alias for --denoising operator.")
+    pre_grp.add_argument("--motion-preset", type=str, default="none", choices=["none", "dredge_fast", "dredge", "nonrigid_accurate", "nonrigid_fast_and_accurate", "rigid_fast", "kilosort_like"], help="Optional DREDge motion correction preset before sorting.")
+    pre_grp.add_argument("--cache-preprocessed", action="store_true", default=False, help="Save preprocessed recording to binary disk before sorting.")
 
     sorter_grp = parser.add_argument_group("Sorter Engine & Parameters")
-    sorter_grp.add_argument("--sorter", type=str, default="kilosort4", choices=["kilosort4", "mountainsort5", "tridesclous2"], help="Spike sorter engine.")
+    sorter_grp.add_argument("--sorter", type=str, default="kilosort4", choices=["kilosort4", "mountainsort5", "tridesclous2", "spykingcircus2", "lupin"], help="Spike sorter engine.")
+    sorter_grp.add_argument("--group-by-shank", action=argparse.BooleanOptionalAction, default=None, help="Isolate sorting per shank.")
     sorter_grp.add_argument("--nblocks", type=int, default=1, help="Kilosort 4 drift blocks (1=rigid, 5=non-rigid).")
     sorter_grp.add_argument("--ks4-th-universal", type=float, default=9.0, help="Kilosort 4 universal template threshold.")
     sorter_grp.add_argument("--ks4-th-learned", type=float, default=8.0, help="Kilosort 4 learned template threshold.")
     sorter_grp.add_argument("--ks4-batch-size", type=int, default=60000, help="Kilosort 4 samples per batch.")
     sorter_grp.add_argument("--ks4-dmin", type=float, default=None, help="Optional Kilosort 4 vertical template spacing (um).")
+    sorter_grp.add_argument("--ks4-dminx", type=float, default=None, help="Optional Kilosort 4 lateral template spacing (um).")
+    sorter_grp.add_argument("--ks4-whitening-range", type=int, default=None, help="Optional Kilosort 4 whitening range.")
+    sorter_grp.add_argument("--ks4-nearest-chans", type=int, default=None, help="Optional Kilosort 4 nearest channels.")
+    sorter_grp.add_argument("--ks4-max-channel-distance", type=float, default=None, help="Optional Kilosort 4 max channel distance (um).")
     sorter_grp.add_argument("--ks4-artifact-threshold", type=float, default=None, help="Optional Kilosort 4 artifact amplitude clipping threshold.")
-    sorter_grp.add_argument("--ks4-templates-from-data", action=argparse.BooleanOptionalAction, default=True, help="Estimate Kilosort 4 templates from data instead of built-in universal templates.")
-    sorter_grp.add_argument("--ms5-scheme", type=str, default="2", choices=["1", "2", "3"], help="MountainSort 5 scheme (1, 2, or 3).")
-    sorter_grp.add_argument("--detect-sign", type=int, default=-1, choices=[-1, 0, 1], help="Spike detection polarity for MS5/TDC2: -1 (negative), 0 (bidirectional), 1 (positive).")
-    sorter_grp.add_argument("--detect-threshold", type=float, default=None, help="Detection threshold in MAD sigmas (default: 5.5 for MS5, 5.0 for TDC2).")
+    sorter_grp.add_argument("--ks4-templates-from-data", action=argparse.BooleanOptionalAction, default=None, help="Estimate Kilosort 4 templates from data.")
+    sorter_grp.add_argument("--ms5-scheme", type=str, default="2", choices=["1", "2", "3"], help="MountainSort 5 scheme.")
+    sorter_grp.add_argument("--detect-sign", type=int, default=-1, choices=[-1, 0, 1], help="Spike detection polarity.")
+    sorter_grp.add_argument("--detect-threshold", type=float, default=None, help="Detection threshold in MAD sigmas.")
     sorter_grp.add_argument("--ms5-detect-time-radius-ms", type=float, default=0.5, help="MountainSort 5 temporal deduplication radius (ms).")
     sorter_grp.add_argument("--ms5-npca-per-channel", type=int, default=3, help="MountainSort 5 PCA components per channel.")
     sorter_grp.add_argument("--ms5-npca-per-subdivision", type=int, default=10, help="MountainSort 5 PCA components per IsoSplit subdivision.")
     sorter_grp.add_argument("--ms5-scheme3-block-duration-sec", type=int, default=1800, help="MountainSort 5 Scheme 3 block duration (seconds).")
-    sorter_grp.add_argument("--tdc2-peak-sign", type=str, default=None, choices=["neg", "pos", "both"], help="Explicit Tridesclous 2 peak polarity override (auto-mapped from --detect-sign if omitted).")
+    sorter_grp.add_argument("--tdc2-peak-sign", type=str, default=None, choices=["neg", "pos", "both"], help="Explicit Tridesclous 2 peak polarity override.")
     sorter_grp.add_argument("--tdc2-motion-correction", action="store_true", default=False, help="Enable Tridesclous 2 built-in DREDge motion correction.")
     sorter_grp.add_argument("--tdc2-motion-preset", type=str, default="dredge_fast", help="Motion correction preset when --tdc2-motion-correction is enabled.")
-    sorter_grp.add_argument("--tdc2-n-peaks-per-channel", type=int, default=5000, help="Tridesclous 2 max peaks sampled per channel for clustering.")
+    sorter_grp.add_argument("--tdc2-n-peaks-per-channel", type=int, default=5000, help="Tridesclous 2 max peaks sampled per channel.")
     sorter_grp.add_argument("--tdc2-min-firing-rate", type=float, default=0.1, help="Tridesclous 2 minimum unit firing rate (Hz).")
+    sorter_grp.add_argument("--sc2-motion-correction", action="store_true", default=False, help="Enable SpyKING CIRCUS 2 built-in motion correction.")
+    sorter_grp.add_argument("--lupin-motion-correction", action="store_true", default=False, help="Enable Lupin built-in motion correction.")
 
     post_grp = parser.add_argument_group("Post-Processing, QC & Phy Export")
     post_grp.add_argument("--remove-duplicated-spikes", action="store_true", default=False, help="Run official si.remove_duplicated_spikes() after sorting.")
     post_grp.add_argument("--duplicate-censored-ms", type=float, default=0.3, help="Censored refractory window (ms) for --remove-duplicated-spikes.")
-    post_grp.add_argument("--max-spikes-per-unit", type=int, default=300, help="Max sampled spikes per unit for waveforms/PCs.")
-    post_grp.add_argument("--qc-max-isi", type=float, default=0.5, help="Auto-QC maximum ISI violation ratio for 'good' units.")
-    post_grp.add_argument("--qc-max-amp-cutoff", type=float, default=0.1, help="Auto-QC maximum amplitude cutoff for 'good' units.")
-    post_grp.add_argument("--qc-min-presence", type=float, default=0.8, help="Auto-QC minimum presence ratio for 'good' units.")
-    post_grp.add_argument("--qc-min-snr", type=float, default=2.0, help="Auto-QC minimum SNR for 'good' units.")
-    post_grp.add_argument("--no-apply-auto-groups", action="store_true", default=False, help="Leave Phy cluster_group.tsv as 'unsorted' while keeping QC metrics in CSV/TSV.")
-    post_grp.add_argument("--no-copy-binary", action="store_true", default=False, help="Skip copying recording.dat into phy_export/ (saves disk space on long recordings).")
+    post_grp.add_argument("--remove-redundant-units", action="store_true", default=False, help="Run official scur.remove_redundant_units() after sorting.")
+    post_grp.add_argument("--redundant-threshold", type=float, default=0.9, help="Duplicate template threshold for --remove-redundant-units.")
+    post_grp.add_argument("--max-spikes-per-unit", type=int, default=500, help="Max sampled spikes per unit for waveforms/PCs.")
+    post_grp.add_argument("--similarity-method", type=str, default="l1", choices=["l1", "cosine"], help="Template similarity metric.")
+    post_grp.add_argument("--auto-merge-mode", type=str, default="suggest", choices=["suggest", "none", "temporal_splits", "similarity_correlograms", "x_contaminations", "both"], help="Official auto_merge mode ('suggest' exports auto_merge_suggestions.tsv).")
+    post_grp.add_argument("--curation-method", type=str, default="bombcell", choices=["bombcell", "threshold", "unitrefine", "none"], help="Official unit curation method.")
+    post_grp.add_argument("--qc-preset", type=str, default="allen", choices=["allen", "ibl", "custom"], help="Threshold QC preset when --curation-method threshold.")
+    post_grp.add_argument("--qc-max-isi", type=float, default=0.5, help="Auto-QC maximum ISI violation ratio (custom preset).")
+    post_grp.add_argument("--qc-max-amp-cutoff", type=float, default=0.1, help="Auto-QC maximum amplitude cutoff (custom preset).")
+    post_grp.add_argument("--qc-min-presence", type=float, default=0.8, help="Auto-QC minimum presence ratio (custom preset).")
+    post_grp.add_argument("--qc-min-snr", type=float, default=2.0, help="Auto-QC minimum SNR (custom preset).")
+    post_grp.add_argument("--curation-thresholds-file", type=str, default=None, help="Optional JSON file with custom Bombcell/threshold rules.")
+    post_grp.add_argument("--unitrefine-noise-model", type=str, default=None, help="Optional UnitRefine noise model folder.")
+    post_grp.add_argument("--unitrefine-sua-mua-model", type=str, default=None, help="Optional UnitRefine SUA/MUA model folder.")
+    post_grp.add_argument("--no-apply-auto-groups", action="store_true", default=False, help="Leave Phy cluster_group.tsv as 'unsorted'.")
+    post_grp.add_argument("--no-copy-binary", action="store_true", default=False, help="Skip copying recording.dat into phy_export/.")
     post_grp.add_argument("--no-waveforms", action="store_true", default=False, help="Skip exporting _phy_spikes_subset.* raw waveform overlays.")
 
     args = parser.parse_args()
@@ -1042,6 +1679,7 @@ def main() -> None:
         probe_pitch=args.probe_pitch,
         probe_file=args.probe_file,
         sorter=args.sorter,
+        group_by_shank=args.group_by_shank,
         nblocks=args.nblocks,
         sampling_frequency=args.sampling_frequency,
         stream_id=args.stream_id,
@@ -1049,15 +1687,22 @@ def main() -> None:
         gain_to_uv=args.gain_to_uv,
         start_sec=args.start_sec,
         end_sec=args.end_sec,
+        filter_type=args.filter_type,
         freq_min=args.freq_min,
         freq_max=args.freq_max,
         notch_freq=args.notch_freq,
         notch_q=args.notch_q,
         apply_phase_shift=args.apply_phase_shift,
+        artifact_removal=args.artifact_removal,
         skip_bad_channel_detection=args.skip_bad_channel_detection,
+        bad_channel_method=args.bad_channel_method,
+        max_bad_channel_fraction=args.max_bad_channel_fraction,
+        allow_high_bad_fraction=args.allow_high_bad_fraction,
         remove_channels=args.remove_channels,
+        denoising=args.denoising,
         car_mode=args.car_mode,
         car_operator=args.car_operator,
+        motion_preset=args.motion_preset,
         cache_preprocessed=args.cache_preprocessed,
         n_jobs=args.n_jobs,
         chunk_duration=args.chunk_duration,
@@ -1065,6 +1710,10 @@ def main() -> None:
         ks4_th_learned=args.ks4_th_learned,
         ks4_batch_size=args.ks4_batch_size,
         ks4_dmin=args.ks4_dmin,
+        ks4_dminx=args.ks4_dminx,
+        ks4_whitening_range=args.ks4_whitening_range,
+        ks4_nearest_chans=args.ks4_nearest_chans,
+        ks4_max_channel_distance=args.ks4_max_channel_distance,
         ks4_artifact_threshold=args.ks4_artifact_threshold,
         ks4_templates_from_data=args.ks4_templates_from_data,
         ms5_scheme=args.ms5_scheme,
@@ -1079,13 +1728,24 @@ def main() -> None:
         tdc2_motion_preset=args.tdc2_motion_preset,
         tdc2_n_peaks_per_channel=args.tdc2_n_peaks_per_channel,
         tdc2_min_firing_rate=args.tdc2_min_firing_rate,
+        sc2_motion_correction=args.sc2_motion_correction,
+        lupin_motion_correction=args.lupin_motion_correction,
         remove_duplicated_spikes=args.remove_duplicated_spikes,
         duplicate_censored_ms=args.duplicate_censored_ms,
+        remove_redundant_units=args.remove_redundant_units,
+        redundant_threshold=args.redundant_threshold,
         max_spikes_per_unit=args.max_spikes_per_unit,
+        similarity_method=args.similarity_method,
+        auto_merge_mode=args.auto_merge_mode,
+        curation_method=args.curation_method,
+        qc_preset=args.qc_preset,
         qc_max_isi=args.qc_max_isi,
         qc_max_amp_cutoff=args.qc_max_amp_cutoff,
         qc_min_presence=args.qc_min_presence,
         qc_min_snr=args.qc_min_snr,
+        curation_thresholds_file=args.curation_thresholds_file,
+        unitrefine_noise_model=args.unitrefine_noise_model,
+        unitrefine_sua_mua_model=args.unitrefine_sua_mua_model,
         apply_auto_groups=not args.no_apply_auto_groups,
         copy_binary=not args.no_copy_binary,
         add_waveforms=not args.no_waveforms,

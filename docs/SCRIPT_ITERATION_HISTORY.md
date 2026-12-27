@@ -2245,3 +2245,16 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
    - **遗留 Bug 根治**：修复 `ms5_aligned` / `ms5_scheme1` / `sort_tetrode_snippets` 未向 `_execute_*` 透传 `tetrode_groups` / `layout` / `tetrode_slots` / `n_channels_eff` 的 `NameError` 与 `whitening_eye` 维度问题；修复 `waveclus3` `properties` 键名与 NumPy 1.26 `NumpySorting` 兼容问题；修复 `Alt+J` 40 kHz Plexon 短片段 `waveform_baseline_flatness` `baseline_window_ms` 覆盖波谷导致误判 `noise` 的问题。
    - **4 大零 MATLAB 聚类后端 + 伪影隔离**：`sort_tetrode_snippets_ms5_aligned.py` 集成 `--cluster-engine {isosplit6, klustakwik, hdbscan, waveclus3_spc}`、核心时窗 PCA（`--feature-window-ms "-0.25,0.65"`）、死丝屏蔽、极端幅度/削顶与可选跨四极管同步伪影隔离（100% 事件保留至 Cluster 0 `noise`）、双向 `--detect-sign 0` 及官方 `find_duplicated_spikes` 去重。
    - **完整官方 `SortingAnalyzer` + `auto_merge` + Bombcell QC + Phy `Alt+P` 直通**：注入 `noise_levels` 与 `spike_amplitudes` 补全 `snr` / `amplitude_cutoff` / `amplitude_median` / `noise_cutoff` / `sliding_rp_violation` 及 10× 单通道 `template_metrics`；新增 `--auto-merge-mode` 导出 `auto_merge_suggestions.tsv` 并在 Phy `Alt+P` 中支持一键定位与合并（`Ctrl+Z` 可撤回）；默认切换至官方 `bombcell_label_units`。
+
+---
+
+## 第三十八阶段：连续数据分选官方化升级、四极丝 Kilosort 4 物理隔离与 `neuroflow_ephys` 适配层对齐 (2026-12-27)
+
+1. **`neuroflow_ephys` Snippet/MClust 适配器与目录库修复 (`sort/adapters.py`, `catalog/store.py`, `pipeline/runner.py`)**：
+   - 修复 `run_snippet_adapter` 与 `run_mclust_adapter` 参数名对齐（`--data-path` / `--input-dir`、`--no-*` 布尔反向开关、`PipelineConfig` 全字段透传），补全 `RunManifest` 字段（`analyzer_rel_path`, `summary_rel_path`, `sampling_frequency_hz`, `num_channels_raw=0` 兜底, `duration_sec`, `sorter_version`），并在 `_insert_unit_metrics` 兼容 `n_spikes` 与 `isi_violation_rate` 别名。
+2. **连续预处理与四极丝 Kilosort 4 独立隔离 (`preprocess/pipeline.py`, `sort/continuous.py`)**：
+   - `bad_channel_method="auto"` 在四极丝或 `<12` 通道自动采用 `mad`，`>=12` 通道硅探针采用 `coherence+psd`；新增硅探针可选 DREDge `si.correct_motion`（`--motion-preset`，对四极丝明确阻断报错）。
+   - 四极丝 KS4 默认启用 `group_by_shank=True`，锁定 `whitening_range=4`、`nearest_chans=4`、`max_channel_distance=max(50, 2*pitch)`、`dmin=dminx=pitch`、`nblocks=0`、`do_CAR=False`、`do_correction=False`、`invert_sign=(detect_sign==1)`，并过滤 `<2` 通道分组。
+3. **连续后处理、官方 `auto_merge` 与 `bombcell` 默认质控 (`postprocess/analyzer.py`, `export/phy.py`, `recipes/*.yaml`)**：
+   - 补全 10× 单通道 `template_metrics`、全量 `quality_metrics`（含 `amplitude_median`、`noise_cutoff`、`sliding_rp_violation`、`isolation_distance`、`l_ratio`）、官方 `compute_merge_unit_groups` + `MergeUnitsSorting`（默认 `auto_merge_mode="suggest"`，导出 `auto_merge_suggestions.tsv` 与 `auto_merge_log.json`），默认 `curation_method="bombcell"`（`non_soma -> mua`、`sliding_rp_violation -> rp_contamination` 回退）。
+   - 同步更新 `scripts/sort_continuous_tetrode.py`、`scripts/sort_silicon_probe.py`、`cli.py`、`scripts/invivo_gui/spec_loader.py`、`recipes/*.yaml` 与 `v1.x` 独立脚本（保留 `--car-mode`/`--car-operator` 向后兼容别名）及 `invivo_ephys_preprocessing.zip`。
