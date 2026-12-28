@@ -1485,11 +1485,11 @@ def save_automerge_prefs(prefs: dict[str, Any], path: Path | None = None) -> Pat
     return p
 
 
-@contextlib.contextmanager
-def _si_numpy1_compat():
-    """Translate `np.argsort(..., stable=True)` -> `kind='stable'` for SpikeInterface>=0.105 on NumPy 1.x."""
+def _ensure_si_numpy1_argsort_compat() -> None:
+    """Thread-safe one-time `np.argsort(..., stable=True)` compat for SpikeInterface>=0.105 on NumPy 1.x."""
     if tuple(int(x) for x in np.__version__.split(".")[:2]) >= (2, 0):
-        yield
+        return
+    if getattr(np.argsort, "_invivo_stable_compat", False):
         return
 
     orig_argsort = np.argsort
@@ -1499,11 +1499,15 @@ def _si_numpy1_compat():
             kind = "stable" if stable else "quicksort"
         return orig_argsort(a, axis=axis, kind=kind, order=order)
 
+    _argsort_compat._invivo_stable_compat = True  # type: ignore[attr-defined]
     np.argsort = _argsort_compat
-    try:
-        yield
-    finally:
-        np.argsort = orig_argsort
+
+
+@contextlib.contextmanager
+def _si_numpy1_compat():
+    """Ensure NumPy 1.x argsort compat is installed without cross-thread global mutation."""
+    _ensure_si_numpy1_argsort_compat()
+    yield
 
 
 def _parse_params_py_dat_info(dir_path: Path) -> dict[str, Any]:
@@ -1652,9 +1656,21 @@ def _capture_live_automerge_snapshot(
         nbefore = min(n_win - 2, max(1, int(round(0.001 * sr))))
 
     st_arr = getattr(model, "spike_templates", None)
-    spike_templates_copy = np.asarray(st_arr, dtype=np.int32).copy() if st_arr is not None and len(st_arr) == len(spike_samples) else None
+    spike_templates_copy = np.asarray(st_arr, dtype=np.int32).ravel().copy() if st_arr is not None and len(st_arr) == len(spike_samples) else None
     static_tmpl_copy = np.asarray(static_templates, dtype=np.float32).copy() if static_templates is not None else None
     tmpl_ind_copy = np.load(dir_path / "template_ind.npy").copy() if (dir_path / "template_ind.npy").is_file() else None
+    w_inv_copy = np.load(dir_path / "whitening_mat_inv.npy").astype(np.float32).copy() if (dir_path / "whitening_mat_inv.npy").is_file() else None
+
+    gain_to_uv: float | None = None
+    meta_path = dir_path.parent / "sorting_metadata.json"
+    if meta_path.is_file():
+        try:
+            meta_json = json.loads(meta_path.read_text(encoding="utf-8"))
+            g_val = (meta_json.get("parameters") or {}).get("gain_to_uv")
+            if g_val is not None and float(g_val) > 0:
+                gain_to_uv = float(g_val)
+        except Exception:
+            pass
 
     return {
         "dir_path": dir_path,
@@ -1674,6 +1690,8 @@ def _capture_live_automerge_snapshot(
         "spike_templates": spike_templates_copy,
         "static_templates": static_tmpl_copy,
         "template_ind": tmpl_ind_copy,
+        "whitening_mat_inv": w_inv_copy,
+        "gain_to_uv": gain_to_uv,
         "exclude_noise": bool(exclude_noise),
         "exclude_mua": bool(exclude_mua),
         "generation": int(generation),
@@ -1713,12 +1731,44 @@ def _resolve_unit_wire_channels(
     return None
 
 
+def _build_dense_precomputed_templates(snapshot: dict[str, Any]) -> np.ndarray | None:
+    """Scatter sparse `templates.npy` (+ `template_ind.npy`) into dense `(n_tmpl, n_win, n_ch)` and unwhiten if needed."""
+    raw_t = snapshot.get("static_templates")
+    if raw_t is None or raw_t.ndim != 3 or raw_t.shape[0] == 0:
+        return None
+    n_t, n_w, n_tc = raw_t.shape
+    n_ch = int(snapshot["n_channels"])
+    t_ind = snapshot.get("template_ind")
+    if n_tc == n_ch:
+        dense = raw_t.astype(np.float32, copy=True)
+    elif t_ind is not None and t_ind.shape[0] == n_t and t_ind.shape[1] == n_tc:
+        dense = np.zeros((n_t, n_w, n_ch), dtype=np.float32)
+        for tid in range(n_t):
+            chs = np.asarray(t_ind[tid], dtype=np.int64)
+            valid = (chs >= 0) & (chs < n_ch)
+            if np.any(valid):
+                dense[tid][:, chs[valid]] = raw_t[tid][:, valid]
+    else:
+        return None
+
+    w_inv = snapshot.get("whitening_mat_inv")
+    if w_inv is not None and w_inv.shape == (n_ch, n_ch):
+        if not np.allclose(w_inv, np.eye(n_ch, dtype=np.float32), atol=1e-3):
+            dense = np.einsum("twc,dc->twd", dense, w_inv).astype(np.float32)
+    return dense
+
+
 def _compute_live_templates_from_snapshot(
     snapshot: dict[str, Any],
     template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] | None = None,
-    max_spikes_per_unit: int = 300,
-) -> tuple[list[int], np.ndarray, dict[str, Any]]:
-    """Compute live per-cluster `(n_win, n_ch)` mean templates incrementally with deterministic spike-signature cache."""
+    max_spikes_per_unit: int = 150,
+    progress_cb: Any = None,
+) -> tuple[list[int], np.ndarray, dict[str, Any], dict[int, tuple[int, int, int, int, int]]]:
+    """Compute live per-cluster `(n_win, n_ch)` mean templates incrementally.
+
+    - Unchanged or purely-merged clusters reuse official precomputed `templates.npy` in <1 ms (zero HDD seeks).
+    - Split / reclustered / stripped clusters recompute via official `si.read_binary` / `raw_waveforms.npy` / `_phy_spikes_subset`.
+    """
     dir_path: Path = snapshot["dir_path"]
     spike_clusters: np.ndarray = snapshot["spike_clusters"]
     cluster_groups: dict[int, str] = snapshot["cluster_groups"]
@@ -1729,6 +1779,7 @@ def _compute_live_templates_from_snapshot(
     ch_map: np.ndarray = snapshot["channel_mapping"]
     ch_pos: np.ndarray = snapshot["channel_positions"]
     spike_samples: np.ndarray = snapshot["spike_samples"]
+    spike_templates: np.ndarray | None = snapshot.get("spike_templates")
 
     active_cids: list[int] = []
     n_excluded = 0
@@ -1748,13 +1799,11 @@ def _compute_live_templates_from_snapshot(
             "cache_hits": 0,
             "recomputed": 0,
             "n_excluded": n_excluded,
-        }
+        }, {}
 
-    # Build spike-id lists per active cluster
     cid_to_sids: dict[int, np.ndarray] = {}
     cid_to_sig: dict[int, tuple[int, int, int, int, int]] = {}
     active_set = set(active_cids)
-    # Fast vectorized grouping
     mask_act = np.isin(spike_clusters, np.asarray(active_cids, dtype=np.int64))
     act_idx = np.flatnonzero(mask_act)
     act_cls = spike_clusters[act_idx]
@@ -1777,12 +1826,19 @@ def _compute_live_templates_from_snapshot(
             "cache_hits": 0,
             "recomputed": 0,
             "n_excluded": n_excluded,
-        }
+        }, {}
 
     if template_cache is not None:
         valid_sigs = set(cid_to_sig.values())
         for stale_k in [k for k in list(template_cache.keys()) if k not in valid_sigs]:
             del template_cache[stale_k]
+
+    dense_pre_tmpls = _build_dense_precomputed_templates(snapshot)
+    tmpl_total_counts: np.ndarray | None = None
+    if dense_pre_tmpls is not None and spike_templates is not None:
+        valid_st = spike_templates[spike_templates >= 0]
+        if len(valid_st) > 0:
+            tmpl_total_counts = np.bincount(valid_st, minlength=dense_pre_tmpls.shape[0])
 
     templates_out = np.zeros((len(active_cids), n_win, n_ch), dtype=np.float32)
     cache_hits = 0
@@ -1799,12 +1855,34 @@ def _compute_live_templates_from_snapshot(
                 sources_used.append(cached_src)
                 cache_hits += 1
                 continue
+
+        sids = cid_to_sids[cid]
+        # Fast official path: if every spike_template inside `cid` is >=98% intact (unchanged or pure merge),
+        # compute exact spike-count weighted mean directly from official `templates.npy` (zero disk seeks).
+        if dense_pre_tmpls is not None and spike_templates is not None and tmpl_total_counts is not None:
+            tids = spike_templates[sids]
+            u_tids, t_cnts = np.unique(tids, return_counts=True)
+            valid_t = (u_tids >= 0) & (u_tids < dense_pre_tmpls.shape[0])
+            if np.any(valid_t):
+                u_v = u_tids[valid_t]
+                c_v = t_cnts[valid_t]
+                tot_v = np.maximum(1, tmpl_total_counts[u_v])
+                if bool(np.all(c_v.astype(np.float64) / tot_v.astype(np.float64) >= 0.98)):
+                    weights = c_v.astype(np.float64) / float(np.sum(c_v))
+                    w_sum = np.tensordot(weights, dense_pre_tmpls[u_v], axes=(0, 0)).astype(np.float32)
+                    if np.ptp(w_sum) > 0.0:
+                        templates_out[out_i] = w_sum
+                        sources_used.append("templates.npy")
+                        cache_hits += 1
+                        if template_cache is not None:
+                            template_cache[sig] = (w_sum.copy(), "templates.npy")
+                        continue
+
         misses.append((out_i, cid))
 
     if misses:
-        # Open available read-only sources once across all cache misses
         raw_mm = None
-        dat_mm = None
+        rec_bin = None
         sub_sp_sorted = sub_sp_order = sub_wf_mm = sub_ch = None
 
         raw_path = dir_path / "raw_waveforms.npy"
@@ -1819,14 +1897,17 @@ def _compute_live_templates_from_snapshot(
         n_ch_dat = int(dat_info.get("n_channels_dat") or n_ch)
         if dat_path is not None and dat_path.is_file() and n_ch_dat > 0:
             try:
-                dt = np.dtype(dat_info.get("dtype", "int16"))
-                offset = int(dat_info.get("offset", 0))
-                n_bytes = dat_path.stat().st_size - offset
-                n_samp_dat = n_bytes // (dt.itemsize * n_ch_dat)
-                if n_samp_dat > n_win:
-                    dat_mm = np.memmap(dat_path, dtype=dt, mode="r", offset=offset, shape=(n_samp_dat, n_ch_dat))
+                import spikeinterface.core as sc
+
+                rec_bin = sc.read_binary(
+                    file_paths=dat_path,
+                    sampling_frequency=float(snapshot["sample_rate"]),
+                    dtype=str(dat_info.get("dtype", "int16")),
+                    num_channels=n_ch_dat,
+                    file_offset=int(dat_info.get("offset", 0)),
+                )
             except Exception as exc:
-                logger.debug(f"Could not mmap recording.dat ({dat_path}): {exc}")
+                logger.debug(f"Could not open official si.read_binary({dat_path}): {exc}")
 
         sub_sp_p = dir_path / "_phy_spikes_subset.spikes.npy"
         sub_wf_p = dir_path / "_phy_spikes_subset.waveforms.npy"
@@ -1842,8 +1923,39 @@ def _compute_live_templates_from_snapshot(
             except Exception as exc:
                 logger.debug(f"Could not load _phy_spikes_subset: {exc}")
 
+        # Align recording.dat gain_to_uV with templates.npy physical scale if available
+        gain_uv = float(snapshot.get("gain_to_uv") or 1.0)
+        if snapshot.get("gain_to_uv") is None and rec_bin is not None and dense_pre_tmpls is not None and spike_templates is not None:
+            for ref_cid in active_cids:
+                ref_sids = cid_to_sids[ref_cid]
+                ref_tids = spike_templates[ref_sids]
+                if len(ref_sids) >= 20 and np.all(ref_tids == ref_tids[0]) and 0 <= int(ref_tids[0]) < dense_pre_tmpls.shape[0]:
+                    ref_tmpl = dense_pre_tmpls[int(ref_tids[0])]
+                    ptp_ref = float(np.max(np.ptp(ref_tmpl, axis=0)))
+                    if ptp_ref > 0.0:
+                        sub_ref = ref_sids[np.linspace(0, len(ref_sids) - 1, min(40, len(ref_sids)), dtype=np.int64)]
+                        n_tot_r = int(rec_bin.get_num_samples())
+                        nafter = n_win - nbefore
+                        acc_r = np.zeros((n_win, len(ch_map)), dtype=np.float64)
+                        cnt_r = 0
+                        for st in np.sort(spike_samples[sub_ref]):
+                            s0, s1 = int(st) - nbefore, int(st) + nafter
+                            if 0 <= s0 and s1 <= n_tot_r:
+                                seg = rec_bin.get_traces(start_frame=s0, end_frame=s1, channel_ids=ch_map).astype(np.float32)
+                                seg -= np.median(seg, axis=0, keepdims=True)
+                                acc_r += seg
+                                cnt_r += 1
+                        if cnt_r > 0:
+                            ptp_raw = float(np.max(np.ptp(acc_r / float(cnt_r), axis=0)))
+                            if ptp_raw > 0.0:
+                                gain_uv = ptp_ref / ptp_raw
+                    break
+
         try:
-            for out_i, cid in misses:
+            n_misses = len(misses)
+            for m_i, (out_i, cid) in enumerate(misses):
+                if progress_cb is not None:
+                    progress_cb(m_i + 1, n_misses, f"重算拆分簇 {cid} 模板 ({m_i + 1}/{n_misses})...")
                 sids = cid_to_sids[cid]
                 if len(sids) > max_spikes_per_unit:
                     sel_idx = np.linspace(0, len(sids) - 1, max_spikes_per_unit, dtype=np.int64)
@@ -1866,22 +1978,21 @@ def _compute_live_templates_from_snapshot(
                         wire_chs = _resolve_unit_wire_channels(
                             sids, n_w_raw, n_ch, ch_shanks,
                             sub_sp_sorted, sub_sp_order, sub_ch,
-                            snapshot["spike_templates"], snapshot["template_ind"],
+                            spike_templates, snapshot["template_ind"],
                         )
                         if wire_chs is not None:
                             tmpl[:n_pts_use, wire_chs] = np.mean(w_raw[:, :n_pts_use, :], axis=0)
                             src_tag = "raw_waveforms.npy"
 
-                # Priority 2: recording.dat (continuous full-recording source)
-                if src_tag == "none" and dat_mm is not None and len(spike_samples) > int(np.max(sample_sids)):
-                    n_tot_dat = int(dat_mm.shape[0])
+                # Priority 2: Official SpikeInterface `si.read_binary` on `recording.dat` (sorted sequential seeks)
+                if src_tag == "none" and rec_bin is not None and len(spike_samples) > int(np.max(sample_sids)):
+                    n_tot_dat = int(rec_bin.get_num_samples())
                     nafter = n_win - nbefore
                     if n_ch > 64 and len(ch_pos) == n_ch:
-                        # Restrict high-density probe extraction to nearest 16 channels around initial peak channel
                         seed_chs = _resolve_unit_wire_channels(
                             sids, min(16, n_ch), n_ch, ch_shanks,
                             sub_sp_sorted, sub_sp_order, sub_ch,
-                            snapshot["spike_templates"], snapshot["template_ind"],
+                            spike_templates, snapshot["template_ind"],
                         )
                         if seed_chs is not None and len(seed_chs) > 0:
                             center = ch_pos[seed_chs[0], :2]
@@ -1899,20 +2010,20 @@ def _compute_live_templates_from_snapshot(
                     if len(dat_cols) > 0:
                         acc = np.zeros((n_win, len(dat_cols)), dtype=np.float64)
                         n_used = 0
-                        for st in spike_samples[sample_sids]:
+                        for st in np.sort(spike_samples[sample_sids]):
                             s0 = int(st) - nbefore
                             s1 = int(st) + nafter
                             if s0 < 0 or s1 > n_tot_dat:
                                 continue
-                            seg = np.asarray(dat_mm[s0:s1][:, dat_cols], dtype=np.float32)
-                            seg = seg - np.median(seg, axis=0, keepdims=True)
+                            seg = rec_bin.get_traces(start_frame=s0, end_frame=s1, channel_ids=dat_cols).astype(np.float32)
+                            seg -= np.median(seg, axis=0, keepdims=True)
                             acc += seg
                             n_used += 1
                         if n_used > 0:
-                            tmpl[:, local_chs] = (acc / float(n_used)).astype(np.float32)
+                            tmpl[:, local_chs] = ((acc / float(n_used)) * gain_uv).astype(np.float32)
                             src_tag = "recording.dat"
 
-                # Priority 3: _phy_spikes_subset.waveforms.npy (when --no-copy-binary / --no-save-full-waveforms)
+                # Priority 3: _phy_spikes_subset.waveforms.npy
                 if src_tag == "none" and sub_sp_sorted is not None and sub_wf_mm is not None and len(sub_sp_sorted) > 0:
                     pos = np.searchsorted(sub_sp_sorted, sids)
                     valid = (pos < len(sub_sp_sorted)) & (sub_sp_sorted[np.minimum(pos, len(sub_sp_sorted) - 1)] == sids)
@@ -1935,18 +2046,15 @@ def _compute_live_templates_from_snapshot(
                                 src_tag = "_phy_spikes_subset"
 
                 # Priority 4: Last-resort static templates weighted average
-                if src_tag == "none" and snapshot["static_templates"] is not None and snapshot["spike_templates"] is not None:
-                    st_all = snapshot["static_templates"]
-                    tids = snapshot["spike_templates"][sids]
+                if src_tag == "none" and dense_pre_tmpls is not None and spike_templates is not None:
+                    tids = spike_templates[sids]
                     u_tids, t_cnts = np.unique(tids, return_counts=True)
-                    valid_t = (u_tids >= 0) & (u_tids < st_all.shape[0])
+                    valid_t = (u_tids >= 0) & (u_tids < dense_pre_tmpls.shape[0])
                     if np.any(valid_t):
-                        u_tids = u_tids[valid_t]
-                        t_cnts = t_cnts[valid_t].astype(np.float64)
-                        w_sum = np.tensordot(t_cnts / np.sum(t_cnts), st_all[u_tids], axes=(0, 0))
-                        n_pts_use = min(n_win, w_sum.shape[0])
-                        n_ch_use = min(n_ch, w_sum.shape[1])
-                        tmpl[:n_pts_use, :n_ch_use] = w_sum[:n_pts_use, :n_ch_use]
+                        u_v = u_tids[valid_t]
+                        c_v = t_cnts[valid_t].astype(np.float64)
+                        w_sum = np.tensordot(c_v / float(np.sum(c_v)), dense_pre_tmpls[u_v], axes=(0, 0))
+                        tmpl = w_sum.astype(np.float32)
                         src_tag = "static_templates_fallback"
 
                 templates_out[out_i] = tmpl
@@ -1955,7 +2063,7 @@ def _compute_live_templates_from_snapshot(
                 if template_cache is not None and src_tag != "none":
                     template_cache[cid_to_sig[cid]] = (tmpl.copy(), src_tag)
         finally:
-            for mm_obj in (raw_mm, dat_mm, sub_wf_mm):
+            for mm_obj in (raw_mm, sub_wf_mm):
                 if mm_obj is not None:
                     m_handle = getattr(mm_obj, "_mmap", None)
                     if m_handle is not None:
@@ -1974,7 +2082,7 @@ def _compute_live_templates_from_snapshot(
         "cache_hits": cache_hits,
         "recomputed": recomputed,
         "n_excluded": n_excluded,
-    }
+    }, cid_to_sig
 
 
 def _write_automerge_tsv_atomic(tsv_path: Path, rows: list[dict[str, Any]]) -> None:
@@ -2005,14 +2113,137 @@ def _write_automerge_tsv_atomic(tsv_path: Path, rows: list[dict[str, Any]]) -> N
     os.replace(tmp_path, tsv_path)
 
 
+def _run_official_automerge_on_analyzer_subset(
+    sc: Any,
+    scur: Any,
+    get_extension_class: Any,
+    Probe: Any,
+    ProbeGroup: Any,
+    sub_samples: np.ndarray,
+    sub_labels: np.ndarray,
+    sub_cids: list[int],
+    sub_templates: np.ndarray,
+    sub_ch_pos: np.ndarray,
+    sub_ch_shanks: np.ndarray,
+    sr: float,
+    nbefore: int,
+    n_win: int,
+    n_total_samples: int,
+    presets: tuple[str, ...],
+    tetrode_display_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Run official SpikeInterface `compute_merge_unit_groups` on a single shank/group subset."""
+    n_sub_ch = int(sub_templates.shape[2])
+    unit_ids_arr = np.asarray(sub_cids, dtype=np.int64)
+    id_to_idx = {cid: idx for idx, cid in enumerate(sub_cids)}
+    n_spk_map = {cid: int(np.sum(sub_labels == cid)) for cid in sub_cids}
+
+    probe = Probe(ndim=2, si_units="um")
+    if len(sub_ch_pos) != n_sub_ch:
+        sub_ch_pos = np.column_stack([np.zeros(n_sub_ch, dtype=np.float32), np.arange(n_sub_ch, dtype=np.float32) * 25.0])
+    probe.set_contacts(positions=sub_ch_pos[:, :2], shapes="circle", shape_params={"radius": 5.0}, shank_ids=sub_ch_shanks)
+    probe.set_device_channel_indices(np.arange(n_sub_ch))
+    pg = ProbeGroup()
+    pg.add_probe(probe)
+
+    sorting = sc.NumpySorting.from_samples_and_labels(
+        sub_samples,
+        sub_labels,
+        sampling_frequency=float(sr),
+        unit_ids=unit_ids_arr,
+    )
+    sa = sc.SortingAnalyzer(
+        sorting=sorting,
+        recording=None,
+        format="memory",
+        sparsity=None,
+        rec_attributes={
+            "sampling_frequency": float(sr),
+            "channel_ids": np.arange(n_sub_ch, dtype=np.int32),
+            "num_channels": n_sub_ch,
+            "num_samples": [int(n_total_samples)],
+            "dtype": "float32",
+            "is_filtered": True,
+            "probegroup": pg,
+            "properties": {"group": sub_ch_shanks},
+        },
+    )
+    t_ext = get_extension_class("templates")(sa)
+    t_ext.params = {
+        "ms_before": float(nbefore) / float(sr) * 1000.0,
+        "ms_after": float(n_win - nbefore) / float(sr) * 1000.0,
+        "operators": ["average"],
+    }
+    t_ext.run_info = {"run_completed": True, "runtime_s": 0.0}
+    t_ext.data["average"] = sub_templates
+    sa.extensions["templates"] = t_ext
+
+    sa.compute("unit_locations", method="center_of_mass")
+    sa.compute("correlograms", window_ms=50.0, bin_ms=1.0)
+    sim_ext = sa.compute("template_similarity", method="l1")
+    sim_mat = sim_ext.get_data() if sim_ext is not None else None
+    if sim_mat is not None:
+        sim_mat = np.nan_to_num(sim_mat, nan=0.0, posinf=1.0, neginf=0.0)
+
+    out_rows: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[int, int, str]] = set()
+    for preset in presets:
+        try:
+            groups, outs = scur.compute_merge_unit_groups(
+                sa,
+                preset=preset,
+                resolve_graph=True,
+                compute_needed_extensions=True,
+                extra_outputs=True,
+                force_copy=True,
+            )
+        except Exception as exc:
+            logger.debug(f"Live official auto_merge ({preset}) skipped: {exc}")
+            continue
+        tmpl_diff = outs.get("templates_diff")
+        pres_dist = outs.get("presence_distances")
+        for grp in groups:
+            g_list = [int(u) for u in grp]
+            for i in range(len(g_list)):
+                for j in range(i + 1, len(g_list)):
+                    ua, ub = min(g_list[i], g_list[j]), max(g_list[i], g_list[j])
+                    if ua == ub:
+                        continue
+                    key = (ua, ub, preset)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    ia, ib = id_to_idx.get(ua), id_to_idx.get(ub)
+                    cos_v = float(sim_mat[ia, ib]) if (sim_mat is not None and ia is not None and ib is not None) else float("nan")
+                    td_v = float(tmpl_diff[ia, ib]) if (tmpl_diff is not None and ia is not None and ib is not None) else float("nan")
+                    pd_v = float(pres_dist[ia, ib]) if (pres_dist is not None and ia is not None and ib is not None) else float("nan")
+                    out_rows.append(
+                        {
+                            "cluster_a": ua,
+                            "cluster_b": ub,
+                            "tetrode": tetrode_display_id if tetrode_display_id is not None else 1,
+                            "preset": preset,
+                            "cos_sim": round(cos_v, 4) if np.isfinite(cos_v) else "",
+                            "template_diff": round(td_v, 4) if np.isfinite(td_v) else "",
+                            "presence_dist_s": round(pd_v, 2) if np.isfinite(pd_v) else "",
+                            "n_spikes_a": n_spk_map.get(ua, 0),
+                            "n_spikes_b": n_spk_map.get(ub, 0),
+                            "status": "suggested",
+                        }
+                    )
+    return out_rows
+
+
 def _compute_official_automerge_from_snapshot(
     snapshot: dict[str, Any],
     template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] | None = None,
+    shank_cache: dict[tuple[Any, ...], list[dict[str, Any]]] | None = None,
     preset_mode: str = "both",
-    max_spikes_per_unit: int = 300,
+    max_spikes_per_unit: int = 150,
     write_tsv: bool = True,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
-    """Compute official `spikeinterface.curation.compute_merge_unit_groups` on live Phy clusters."""
+    """Compute official `spikeinterface.curation.compute_merge_unit_groups` incrementally per shank on live Phy clusters."""
     t0 = time.time()
     try:
         import spikeinterface.core as sc
@@ -2022,6 +2253,7 @@ def _compute_official_automerge_from_snapshot(
     except ImportError as exc:
         return {"ok": False, "error": f"spikeinterface/probeinterface unavailable: {exc}", "rows": []}
 
+    _ensure_si_numpy1_argsort_compat()
     dir_path: Path = snapshot["dir_path"]
     tsv_path = dir_path / "auto_merge_suggestions.tsv"
     sr: float = snapshot["sample_rate"]
@@ -2029,11 +2261,15 @@ def _compute_official_automerge_from_snapshot(
     n_win: int = snapshot["n_win"]
     nbefore: int = snapshot["nbefore"]
     ch_shanks: np.ndarray = snapshot["channel_shanks"]
+    ch_pos: np.ndarray = snapshot["channel_positions"]
+    if len(ch_pos) != n_ch and n_ch > 0:
+        ch_pos = np.column_stack([np.zeros(n_ch, dtype=np.float32), np.arange(n_ch, dtype=np.float32) * 25.0])
 
-    active_cids, templates_arr, stats = _compute_live_templates_from_snapshot(
+    active_cids, templates_arr, stats, cid_to_sig = _compute_live_templates_from_snapshot(
         snapshot,
         template_cache=template_cache,
         max_spikes_per_unit=max_spikes_per_unit,
+        progress_cb=progress_cb,
     )
     if len(active_cids) < 2:
         if write_tsv and dir_path.is_dir():
@@ -2045,6 +2281,8 @@ def _compute_official_automerge_from_snapshot(
             "source": stats["source"],
             "cache_hits": stats["cache_hits"],
             "recomputed": stats["recomputed"],
+            "shanks_cached": 0,
+            "shanks_recomputed": 0,
             "n_active_units": len(active_cids),
             "n_excluded": stats["n_excluded"],
             "preset_mode": preset_mode,
@@ -2061,128 +2299,86 @@ def _compute_official_automerge_from_snapshot(
     act_samples = act_samples[order]
     act_labels = act_labels[order]
 
-    unit_ids_arr = np.asarray(active_cids, dtype=np.int64)
-    id_to_idx = {cid: idx for idx, cid in enumerate(active_cids)}
-    n_spk_map = {cid: int(np.sum(act_labels == cid)) for cid in active_cids}
-
-    # Map each active unit to its dominant shank via peak-to-peak amplitude channel
-    unit_shank_map: dict[int, int] = {}
-    multi_shank = len(np.unique(ch_shanks)) > 1
-    for idx, cid in enumerate(active_cids):
-        ptp = np.ptp(templates_arr[idx], axis=0)
-        best_ch = int(np.argmax(ptp))
-        unit_shank_map[cid] = int(ch_shanks[best_ch]) if best_ch < len(ch_shanks) else 0
-
-    probe = Probe(ndim=2, si_units="um")
-    ch_pos = snapshot["channel_positions"]
-    if len(ch_pos) != n_ch:
-        ch_pos = np.column_stack([np.zeros(n_ch, dtype=np.float32), np.arange(n_ch, dtype=np.float32) * 25.0])
-    probe.set_contacts(positions=ch_pos[:, :2], shapes="circle", shape_params={"radius": 5.0}, shank_ids=ch_shanks)
-    probe.set_device_channel_indices(np.arange(n_ch))
-    pg = ProbeGroup()
-    pg.add_probe(probe)
-
     n_total_samples = max(
         int(np.max(spike_samples)) + n_win if len(spike_samples) else n_win + 1,
         int(round(snapshot["duration_sec"] * sr)),
     )
 
     if preset_mode == "both":
-        presets = ("temporal_splits", "similarity_correlograms")
+        presets: tuple[str, ...] = ("temporal_splits", "similarity_correlograms")
     elif preset_mode == "all":
         presets = ("temporal_splits", "similarity_correlograms", "x_contaminations")
     else:
         presets = (preset_mode,)
 
+    # Partition active units by dominant shank (via peak-to-peak amplitude channel)
+    shank_to_units: dict[int, list[tuple[int, int]]] = {}
+    for idx, cid in enumerate(active_cids):
+        ptp = np.ptp(templates_arr[idx], axis=0)
+        best_ch = int(np.argmax(ptp))
+        sh = int(ch_shanks[best_ch]) if best_ch < len(ch_shanks) else 0
+        shank_to_units.setdefault(sh, []).append((idx, cid))
+
+    eligible_shanks = [(sh, pairs) for sh, pairs in sorted(shank_to_units.items()) if len(pairs) >= 2]
     rows: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[int, int, str]] = set()
+    shanks_cached = 0
+    shanks_recomputed = 0
+    active_shank_keys: set[tuple[Any, ...]] = set()
+    n_sh = len(eligible_shanks)
 
     with _si_numpy1_compat():
-        sorting = sc.NumpySorting.from_samples_and_labels(
-            act_samples,
-            act_labels,
-            sampling_frequency=float(sr),
-            unit_ids=unit_ids_arr,
-        )
-        sa = sc.SortingAnalyzer(
-            sorting=sorting,
-            recording=None,
-            format="memory",
-            sparsity=None,
-            rec_attributes={
-                "sampling_frequency": float(sr),
-                "channel_ids": np.arange(n_ch, dtype=np.int32),
-                "num_channels": int(n_ch),
-                "num_samples": [int(n_total_samples)],
-                "dtype": "float32",
-                "is_filtered": True,
-                "probegroup": pg,
-                "properties": {"group": ch_shanks},
-            },
-        )
-        t_ext = get_extension_class("templates")(sa)
-        t_ext.params = {
-            "ms_before": float(nbefore) / float(sr) * 1000.0,
-            "ms_after": float(n_win - nbefore) / float(sr) * 1000.0,
-            "operators": ["average"],
-        }
-        t_ext.run_info = {"run_completed": True, "runtime_s": 0.0}
-        t_ext.data["average"] = templates_arr
-        sa.extensions["templates"] = t_ext
+        for sh_i, (sh, unit_pairs) in enumerate(eligible_shanks):
+            sh_cids = [cid for _, cid in unit_pairs]
+            sh_u_idx = [idx for idx, _ in unit_pairs]
+            sh_sigs = tuple(sorted(cid_to_sig[c] for c in sh_cids))
+            sh_key = (int(sh), str(preset_mode), sh_sigs)
+            active_shank_keys.add(sh_key)
 
-        sa.compute("unit_locations")
-        sa.compute("correlograms", window_ms=50.0, bin_ms=1.0)
-        sim_ext = sa.compute("template_similarity", method="l1")
-        sim_mat = sim_ext.get_data() if sim_ext is not None else None
-        if sim_mat is not None:
-            sim_mat = np.nan_to_num(sim_mat, nan=0.0, posinf=1.0, neginf=0.0)
-
-        for preset in presets:
-            try:
-                groups, outs = scur.compute_merge_unit_groups(
-                    sa,
-                    preset=preset,
-                    resolve_graph=True,
-                    compute_needed_extensions=True,
-                    extra_outputs=True,
-                    force_copy=True,
-                )
-            except Exception as exc:
-                logger.debug(f"Live official auto_merge ({preset}) skipped: {exc}")
+            if shank_cache is not None and sh_key in shank_cache:
+                rows.extend(shank_cache[sh_key])
+                shanks_cached += 1
                 continue
-            tmpl_diff = outs.get("templates_diff")
-            pres_dist = outs.get("presence_distances")
-            for grp in groups:
-                g_list = [int(u) for u in grp]
-                for i in range(len(g_list)):
-                    for j in range(i + 1, len(g_list)):
-                        ua, ub = min(g_list[i], g_list[j]), max(g_list[i], g_list[j])
-                        if ua == ub:
-                            continue
-                        if multi_shank and unit_shank_map.get(ua) != unit_shank_map.get(ub):
-                            continue
-                        key = (ua, ub, preset)
-                        if key in seen_pairs:
-                            continue
-                        seen_pairs.add(key)
-                        ia, ib = id_to_idx.get(ua), id_to_idx.get(ub)
-                        cos_v = float(sim_mat[ia, ib]) if (sim_mat is not None and ia is not None and ib is not None) else float("nan")
-                        td_v = float(tmpl_diff[ia, ib]) if (tmpl_diff is not None and ia is not None and ib is not None) else float("nan")
-                        pd_v = float(pres_dist[ia, ib]) if (pres_dist is not None and ia is not None and ib is not None) else float("nan")
-                        rows.append(
-                            {
-                                "cluster_a": ua,
-                                "cluster_b": ub,
-                                "tetrode": unit_shank_map.get(ua, 0) + 1,
-                                "preset": preset,
-                                "cos_sim": round(cos_v, 4) if np.isfinite(cos_v) else "",
-                                "template_diff": round(td_v, 4) if np.isfinite(td_v) else "",
-                                "presence_dist_s": round(pd_v, 2) if np.isfinite(pd_v) else "",
-                                "n_spikes_a": n_spk_map.get(ua, 0),
-                                "n_spikes_b": n_spk_map.get(ub, 0),
-                                "status": "suggested",
-                            }
-                        )
+
+            if progress_cb is not None:
+                progress_cb(sh_i + 1, max(1, n_sh), f"官方计算 Shank {sh + 1} ({sh_i + 1}/{n_sh}, {len(sh_cids)} 簇)...")
+
+            sh_ch_idx = np.where(ch_shanks == sh)[0]
+            if len(sh_ch_idx) == 0:
+                sh_ch_idx = np.arange(n_ch, dtype=np.int64)
+            sh_mask = np.isin(act_labels, np.asarray(sh_cids, dtype=np.int64))
+            sh_samples = act_samples[sh_mask]
+            sh_labels = act_labels[sh_mask]
+            sh_templates = templates_arr[np.ix_(sh_u_idx, np.arange(n_win), sh_ch_idx)]
+            sh_ch_pos = ch_pos[sh_ch_idx]
+            sh_ch_shanks = np.zeros(len(sh_ch_idx), dtype=np.int32)
+
+            sh_rows = _run_official_automerge_on_analyzer_subset(
+                sc=sc,
+                scur=scur,
+                get_extension_class=get_extension_class,
+                Probe=Probe,
+                ProbeGroup=ProbeGroup,
+                sub_samples=sh_samples,
+                sub_labels=sh_labels,
+                sub_cids=sh_cids,
+                sub_templates=sh_templates,
+                sub_ch_pos=sh_ch_pos,
+                sub_ch_shanks=sh_ch_shanks,
+                sr=sr,
+                nbefore=nbefore,
+                n_win=n_win,
+                n_total_samples=n_total_samples,
+                presets=presets,
+                tetrode_display_id=int(sh) + 1,
+            )
+            if shank_cache is not None:
+                shank_cache[sh_key] = list(sh_rows)
+            rows.extend(sh_rows)
+            shanks_recomputed += 1
+
+    if shank_cache is not None:
+        for stale_sk in [k for k in list(shank_cache.keys()) if k not in active_shank_keys]:
+            del shank_cache[stale_sk]
 
     if write_tsv and dir_path.is_dir():
         _write_automerge_tsv_atomic(tsv_path, rows)
@@ -2194,6 +2390,8 @@ def _compute_official_automerge_from_snapshot(
         "source": stats["source"],
         "cache_hits": stats["cache_hits"],
         "recomputed": stats["recomputed"],
+        "shanks_cached": shanks_cached,
+        "shanks_recomputed": shanks_recomputed,
         "n_active_units": len(active_cids),
         "n_excluded": stats["n_excluded"],
         "preset_mode": preset_mode,
@@ -2209,16 +2407,39 @@ class _LiveAutoMergeManager:
         self.controller = controller
         self.prefs: dict[str, Any] = load_automerge_prefs()
         self.template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] = {}
+        self.shank_cache: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         self.generation: int = 0
         self.is_dirty: bool = False
         self.is_running: bool = False
         self.pending_rerun: bool = False
         self.last_result: dict[str, Any] | None = None
+        self.progress_val: int = 0
+        self.progress_max: int = 0
         self.status_text: str = "就绪（等待操作或加载中）"
         self._listeners: list[Any] = []
         self._timer: Any = None
         self._worker: Any = None
         self._disposed: bool = False
+        self._supervisor_bound: bool = False
+
+    def bind_supervisor(self) -> bool:
+        """Bind `cluster` and `save_clustering` events once `controller.supervisor` is constructed."""
+        if self._supervisor_bound or self._disposed:
+            return self._supervisor_bound
+        sup = getattr(self.controller, "supervisor", None)
+        if sup is None:
+            return False
+        self._supervisor_bound = True
+
+        @connect(sender=sup)
+        def on_cluster(sender, up):
+            self.on_cluster_event()
+
+        @connect(sender=sup)
+        def on_save_clustering(sender, *args, **kwargs):
+            self.on_save_event()
+
+        return True
 
     def add_listener(self, cb: Any) -> None:
         if cb not in self._listeners:
@@ -2297,6 +2518,15 @@ class _LiveAutoMergeManager:
             self.status_text = "老数据缺少 auto_merge_suggestions.tsv，准备后台自动生成..."
             self._schedule_timer(800)
 
+    def _on_progress_update(self, done: int, total: int, msg: str) -> None:
+        if self._disposed:
+            return
+        self.progress_val = int(done)
+        self.progress_max = int(total)
+        if msg:
+            self.status_text = msg
+        self._notify()
+
     def trigger_now(self) -> None:
         if self._disposed:
             return
@@ -2306,6 +2536,7 @@ class _LiveAutoMergeManager:
             self._notify()
             return
 
+        _ensure_si_numpy1_argsort_compat()
         try:
             snap = _capture_live_automerge_snapshot(
                 self.controller,
@@ -2320,44 +2551,66 @@ class _LiveAutoMergeManager:
 
         preset_mode = str(self.prefs.get("preset", "both"))
         cache_ref = self.template_cache
+        shank_cache_ref = self.shank_cache
         self.is_running = True
         self.pending_rerun = False
+        self.progress_val = 0
+        self.progress_max = 0
         self.status_text = f"正在后台官方重算 ({preset_mode})..."
+        print(f"[LiveAutoMerge] Starting official recompute (preset={preset_mode}, gen={snap['generation']})...")
         self._notify()
 
         try:
             from PyQt5.QtCore import QThread, pyqtSignal
 
             class _AutoMergeWorker(QThread):
+                progress_update = pyqtSignal(int, int, str)
                 finished_result = pyqtSignal(dict)
 
                 def run(self_w):
-                    res = _compute_official_automerge_from_snapshot(
-                        snap,
-                        template_cache=cache_ref,
-                        preset_mode=preset_mode,
-                        write_tsv=True,
-                    )
+                    try:
+                        res = _compute_official_automerge_from_snapshot(
+                            snap,
+                            template_cache=cache_ref,
+                            shank_cache=shank_cache_ref,
+                            preset_mode=preset_mode,
+                            write_tsv=True,
+                            progress_cb=lambda d, t, m: self_w.progress_update.emit(int(d), int(t), str(m)),
+                        )
+                    except Exception as exc:
+                        traceback.print_exc()
+                        res = {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "rows": [],
+                            "generation": snap["generation"],
+                        }
                     self_w.finished_result.emit(res)
 
             worker = _AutoMergeWorker()
+            worker.progress_update.connect(self._on_progress_update)
             worker.finished_result.connect(self._on_worker_finished)
             worker.finished.connect(worker.deleteLater)
             self._worker = worker
             worker.start()
         except Exception:
-            # Synchronous fallback if QThread cannot start (e.g. headless without QCoreApplication)
-            res = _compute_official_automerge_from_snapshot(
-                snap,
-                template_cache=cache_ref,
-                preset_mode=preset_mode,
-                write_tsv=True,
-            )
+            try:
+                res = _compute_official_automerge_from_snapshot(
+                    snap,
+                    template_cache=cache_ref,
+                    shank_cache=shank_cache_ref,
+                    preset_mode=preset_mode,
+                    write_tsv=True,
+                )
+            except Exception as exc:
+                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rows": [], "generation": snap["generation"]}
             self._on_worker_finished(res)
 
     def _on_worker_finished(self, res: dict[str, Any]) -> None:
         self.is_running = False
         self._worker = None
+        self.progress_val = 0
+        self.progress_max = 0
         if self._disposed:
             return
         self.last_result = res
@@ -2368,17 +2621,22 @@ class _LiveAutoMergeManager:
             src = res.get("source", "none")
             hits = int(res.get("cache_hits", 0))
             recomp = int(res.get("recomputed", 0))
+            sh_c = int(res.get("shanks_cached", 0))
+            sh_r = int(res.get("shanks_recomputed", 0))
             dt_s = float(res.get("elapsed_s", 0.0))
             self.status_text = (
                 f"已同步官方建议 {n_sug} 对 | 波形源: {src} | "
-                f"重算 {recomp} 簇 / 缓存命中 {hits} 簇 | {dt_s:.2f}s"
+                f"簇(重算{recomp}/命中{hits}) | Shank(重算{sh_r}/命中{sh_c}) | {dt_s:.2f}s"
             )
+            print(f"[LiveAutoMerge] Done: {n_sug} suggestions in {dt_s:.2f}s (source={src}, shanks={sh_r}/{sh_c}).")
             if stale or self.pending_rerun:
                 self.pending_rerun = False
                 if self.prefs.get("update_mode", "realtime") == "realtime":
                     self._schedule_timer(400)
         else:
-            self.status_text = f"官方重算跳过/失败: {res.get('error', 'unknown')}"
+            err_msg = res.get("error", "unknown")
+            self.status_text = f"官方重算失败: {err_msg}"
+            print(f"[LiveAutoMerge] Error: {err_msg}")
         self._notify()
 
     def cleanup(self) -> None:
@@ -2457,6 +2715,7 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
         QHBoxLayout,
         QHeaderView,
         QLabel,
+        QProgressBar,
         QPushButton,
         QTableWidget,
         QTableWidgetItem,
@@ -2468,6 +2727,7 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
     if mgr is None:
         mgr = _LiveAutoMergeManager(controller)
         controller._invivo_automerge_manager = mgr
+    mgr.bind_supervisor()
 
     cids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
     suggestions = _load_auto_merge_suggestions(controller)
@@ -2521,6 +2781,11 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
     live_status_lbl.setWordWrap(True)
     vbox.addWidget(live_status_lbl)
 
+    progress_bar = QProgressBar(dlg)
+    progress_bar.setMaximumHeight(12)
+    progress_bar.setVisible(bool(mgr.is_running))
+    vbox.addWidget(progress_bar)
+
     sug_header_lbl = QLabel(f"<b>官方 SpikeInterface 自动合并建议 ({len(suggestions)} 对，来自 auto_merge_suggestions.tsv):</b>", dlg)
     vbox.addWidget(sug_header_lbl)
 
@@ -2543,6 +2808,13 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
         )
         live_status_lbl.setText(f"<b>实时状态:</b> {mgr.status_text}")
         btn_recompute.setEnabled(not mgr.is_running)
+        progress_bar.setVisible(bool(mgr.is_running))
+        if mgr.is_running:
+            if mgr.progress_max > 0:
+                progress_bar.setRange(0, mgr.progress_max)
+                progress_bar.setValue(min(mgr.progress_val, mgr.progress_max))
+            else:
+                progress_bar.setRange(0, 0)
         sug_tbl.setRowCount(len(rows_now))
         for r_i, srow in enumerate(rows_now):
             for c_i, key in enumerate(sug_cols):
@@ -2639,10 +2911,12 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
 
     mgr.add_listener(_fill_sug_table)
 
-    # Trigger initial background generation if auto_merge_suggestions.tsv is missing on an older session
+    # Trigger initial background generation if missing or dirty when opening Alt+P
     dir_path = getattr(getattr(controller, "model", None), "dir_path", None)
-    if dir_path and not (Path(dir_path) / "auto_merge_suggestions.tsv").is_file() and not mgr.is_running:
-        mgr.trigger_now()
+    if not mgr.is_running:
+        missing_tsv = bool(dir_path and not (Path(dir_path) / "auto_merge_suggestions.tsv").is_file())
+        if missing_tsv or (mgr.is_dirty and mgr.prefs.get("update_mode", "realtime") != "manual"):
+            mgr.trigger_now()
 
     vbox.addWidget(summary_lbl)
     vbox.addWidget(tbl, 1)
@@ -2907,16 +3181,11 @@ class InVivoCurationPlugin(IPlugin):
     def attach_to_controller(self, controller: Any) -> None:
         mgr = _LiveAutoMergeManager(controller)
         controller._invivo_automerge_manager = mgr
-        sup = getattr(controller, "supervisor", None)
+        mgr.bind_supervisor()
 
-        if sup is not None:
-            @connect(sender=sup)
-            def on_cluster(sender, up):
-                mgr.on_cluster_event()
-
-            @connect(sender=sup)
-            def on_save_clustering(sender, *args, **kwargs):
-                mgr.on_save_event()
+        @connect(sender=controller)
+        def on_controller_ready(sender):
+            mgr.bind_supervisor()
 
         def _prepare_selection(tag: str, min_spikes: int = 10):
             cluster_ids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
@@ -2931,6 +3200,7 @@ class InVivoCurationPlugin(IPlugin):
 
         @connect(sender=controller)
         def on_gui_ready(sender, gui):
+            mgr.bind_supervisor()
             if hasattr(gui, "destroyed") and hasattr(gui.destroyed, "connect"):
                 try:
                     gui.destroyed.connect(mgr.cleanup)
