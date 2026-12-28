@@ -2258,3 +2258,13 @@ Tridesclous 2 由 SpikeInterface 联合创始人兼首席架构师 Samuel Garcia
 3. **连续后处理、官方 `auto_merge` 与 `bombcell` 默认质控 (`postprocess/analyzer.py`, `export/phy.py`, `recipes/*.yaml`)**：
    - 补全 10× 单通道 `template_metrics`、全量 `quality_metrics`（含 `amplitude_median`、`noise_cutoff`、`sliding_rp_violation`、`isolation_distance`、`l_ratio`）、官方 `compute_merge_unit_groups` + `MergeUnitsSorting`（默认 `auto_merge_mode="suggest"`，导出 `auto_merge_suggestions.tsv` 与 `auto_merge_log.json`），默认 `curation_method="bombcell"`（`non_soma -> mua`、`sliding_rp_violation -> rp_contamination` 回退）。
    - 同步更新 `scripts/sort_continuous_tetrode.py`、`scripts/sort_silicon_probe.py`、`cli.py`、`scripts/invivo_gui/spec_loader.py`、`recipes/*.yaml` 与 `v1.x` 独立脚本（保留 `--car-mode`/`--car-operator` 向后兼容别名）及 `invivo_ephys_preprocessing.zip`。
+
+---
+
+## 第三十九阶段：Phy 实时官方 `auto_merge_suggestions.tsv` 后台更新引擎与轻量 CI 修复 (2026-12-28)
+
+1. **轻量级 CI 懒加载修复 (`d479afe`)**：将 `cli.py`、`pipeline/runner.py`、`sort/__init__.py`、`export/__init__.py` 中的 `spikeinterface` 改为按需懒加载，使 GitHub Actions 无科学计算重型依赖的轻量测试套件全部通过（本地模拟轻量 CI `0` 失败）。
+2. **Phy 实时官方 `auto_merge_suggestions.tsv` 增量更新器 (`plugins/invivo_curation_plugins.py`)**：
+   - 新增 `_LiveAutoMergeManager`（`QTimer` `1.5s` 防抖 + `QThread` 后台线程），监听 Phy `cluster`（含所有原生拆分/合并/撤销与 9 大插件再分选/剥离）及 `save_clustering`（`Ctrl+S`），并在打开缺少 `auto_merge_suggestions.tsv` 的老数据时自动补全生成。
+   - 按簇脉冲签名增量缓存并实时重算真实均值模板（优先级：`raw_waveforms.npy` → `recording.dat` → `_phy_spikes_subset.waveforms.npy` → 静态模板兜底），构造 Recordingless `SortingAnalyzer` 并调用官方 `spikeinterface.curation.compute_merge_unit_groups` 原子写回 `auto_merge_suggestions.tsv`（默认排除 `noise` 并严格执行同 Shank/Tetrode 隔离）。
+   - 升级 `Alt+P` 弹窗增加更新模式（`realtime`/`on_save`/`manual`）、官方预设（`both`/`all`/`similarity_correlograms`/`temporal_splits`/`x_contaminations`）、`排除 noise`/`排除 mua` 与“立即官方重算”按钮（配置持久化至 `~/.phy/invivo_automerge_prefs.json`），并同步至 `v1.x` 与 `invivo_ephys_preprocessing.zip`。

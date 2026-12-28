@@ -6,6 +6,10 @@ For detailed engineering notes, mathematical proofs, and real-data benchmark log
 ## [Unreleased]
 
 ### Added
+- **Live Official `auto_merge_suggestions.tsv` Updater in Phy (`plugins/invivo_curation_plugins.py` & `Alt+P`)**:
+  - Added `_LiveAutoMergeManager` (`QTimer` 1.5s debounce + `QThread` background worker) wired to Phy's `cluster` and `save_clustering` (`Ctrl+S`) events, plus automatic background generation on legacy sessions lacking `auto_merge_suggestions.tsv`.
+  - Recomputes live per-cluster mean templates incrementally (cached by deterministic spike-membership signatures) from `raw_waveforms.npy` (snippet), `recording.dat` (continuous), or `_phy_spikes_subset.waveforms.npy`, and runs official `spikeinterface.curation.compute_merge_unit_groups` on a recordingless `SortingAnalyzer` with `noise`/`mua` filtering and same-shank isolation.
+  - Upgraded `Alt+P` Merge Inspector dialog with live update-mode (`realtime`/`on_save`/`manual`), official preset (`both`/`all`/`similarity_correlograms`/`temporal_splits`/`x_contaminations`), `exclude_noise`/`exclude_mua` toggles persisted to `~/.phy/invivo_automerge_prefs.json`, and instant `Recompute Official` button.
 - **Continuous Sorting Official-Native Upgrade & `neuroflow_ephys` Adapter Alignment**:
   - **Preprocess (`preprocess/pipeline.py`)**: Added `bad_channel_method="auto"` (`mad` on tetrodes / `<12` channels, `coherence+psd` on `>=12`-ch silicon probes) and optional DREDge `si.correct_motion` (`--motion-preset`) for silicon probes (explicitly guarded against tetrodes).
   - **Tetrode KS4 Isolation (`sort/continuous.py`)**: Defaulted `group_by_shank=True` on tetrodes for KS4 and locked per-tetrode parameters (`whitening_range=4`, `nearest_chans=4`, `max_channel_distance=max(50, 2*pitch)`, `dmin=dminx=pitch`, `nblocks=0`, `do_CAR=False`, `do_correction=False`, `invert_sign=(detect_sign==1)`, `<2`-channel group filtering).

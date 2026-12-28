@@ -448,3 +448,170 @@ def test_load_auto_merge_suggestions_and_snippet_baseline_window(tmp_path: Path)
     tm = icp._compute_official_template_metrics_for_cluster(wf_2d, sr=40000.0)
     assert np.isfinite(tm["waveform_baseline_flatness"])
     assert tm["waveform_baseline_flatness"] < 0.1
+
+
+def test_live_automerge_prefs_roundtrip(tmp_path: Path):
+    """Lightweight CI-safe test for live auto-merge preferences persistence."""
+    prefs_path = tmp_path / "automerge_prefs.json"
+    dflt = icp.load_automerge_prefs(prefs_path)
+    assert dflt["update_mode"] == "realtime"
+    assert dflt["preset"] == "both"
+    assert dflt["exclude_noise"] is True
+    assert dflt["exclude_mua"] is False
+
+    icp.save_automerge_prefs(
+        {"update_mode": "on_save", "preset": "all", "exclude_noise": False, "exclude_mua": True, "debounce_ms": 900},
+        prefs_path,
+    )
+    loaded = icp.load_automerge_prefs(prefs_path)
+    assert loaded["update_mode"] == "on_save"
+    assert loaded["preset"] == "all"
+    assert loaded["exclude_noise"] is False
+    assert loaded["exclude_mua"] is True
+    assert loaded["debounce_ms"] == 900
+
+
+def test_live_automerge_recording_dat_recompute_cache_and_noise_exclusion(tmp_path: Path):
+    """Verify official live auto_merge recomputation from recording.dat, noise/shank guards, and template cache."""
+    pytest.importorskip("spikeinterface")
+    pytest.importorskip("probeinterface")
+
+    phy_dir = tmp_path / "phy_cont"
+    phy_dir.mkdir()
+    sr = 20000.0
+    n_ch = 8
+    n_samples = 120000  # 6.0 s
+    rng = np.random.default_rng(123)
+    raw = rng.normal(0.0, 8.0, size=(n_samples, n_ch)).astype(np.float32)
+
+    # Spike waveform shape (60 samples)
+    tt = np.linspace(-1.0, 2.0, 60)
+    wf = (-140.0 * np.exp(-0.5 * (tt / 0.18) ** 2) + 40.0 * np.exp(-0.5 * ((tt - 0.5) / 0.35) ** 2)).astype(np.float32)
+
+    t_u0 = np.arange(1000, 55000, 200, dtype=np.int64)     # cluster 0 on tetrode 0
+    t_u1 = np.arange(60000, 115000, 200, dtype=np.int64)   # cluster 1 on tetrode 0 (temporal split of unit 0!)
+    t_u2 = np.arange(1050, 115000, 220, dtype=np.int64)    # cluster 2 on tetrode 1 (distinct shank)
+    t_u3 = np.arange(1100, 115000, 240, dtype=np.int64)    # cluster 3 marked as 'noise' on tetrode 0
+
+    for st in np.concatenate([t_u0, t_u1, t_u3]):
+        raw[st - 20 : st + 40, 0] += wf * 1.0
+        raw[st - 20 : st + 40, 1] += wf * 0.7
+        raw[st - 20 : st + 40, 2] += wf * 0.4
+        raw[st - 20 : st + 40, 3] += wf * 0.2
+    for st in t_u2:
+        raw[st - 20 : st + 40, 4] += wf * 0.9
+        raw[st - 20 : st + 40, 5] += wf * 0.6
+
+    dat_path = phy_dir / "recording.dat"
+    raw.astype(np.int16).tofile(dat_path)
+    (phy_dir / "params.py").write_text(
+        "dat_path = 'recording.dat'\nn_channels_dat = 8\ndtype = 'int16'\noffset = 0\nsample_rate = 20000.0\n",
+        encoding="utf-8",
+    )
+    ch_pos = np.array([[0, 0], [25, 0], [0, 25], [25, 25], [300, 0], [325, 0], [300, 25], [325, 25]], dtype=np.float32)
+    ch_shanks = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
+    np.save(phy_dir / "channel_positions.npy", ch_pos)
+    np.save(phy_dir / "channel_shanks.npy", ch_shanks)
+
+    samples = np.concatenate([t_u0, t_u1, t_u2, t_u3])
+    labels = np.concatenate([
+        np.full(len(t_u0), 0, dtype=np.int64),
+        np.full(len(t_u1), 1, dtype=np.int64),
+        np.full(len(t_u2), 2, dtype=np.int64),
+        np.full(len(t_u3), 3, dtype=np.int64),
+    ])
+    order = np.argsort(samples, kind="stable")
+    samples, labels = samples[order], labels[order]
+
+    ctrl = SimpleNamespace(
+        model=SimpleNamespace(
+            dir_path=phy_dir,
+            sample_rate=sr,
+            duration=n_samples / sr,
+            spike_samples=samples,
+            channel_positions=ch_pos,
+            channel_shanks=ch_shanks,
+            channel_mapping=np.arange(n_ch, dtype=np.int32),
+            n_channels=n_ch,
+            n_channels_dat=n_ch,
+            templates=np.zeros((4, 60, n_ch), dtype=np.float32),
+            spike_templates=labels.astype(np.int32),
+        ),
+        supervisor=SimpleNamespace(
+            clustering=SimpleNamespace(spike_clusters=labels, cluster_ids=np.array([0, 1, 2, 3])),
+            cluster_meta=SimpleNamespace(get=lambda col, cid: {0: "good", 1: "unsorted", 2: "good", 3: "noise"}.get(int(cid), "unsorted")),
+        ),
+    )
+
+    cache: dict = {}
+    snap1 = icp._capture_live_automerge_snapshot(ctrl, exclude_noise=True, exclude_mua=False, generation=1)
+    res1 = icp._compute_official_automerge_from_snapshot(snap1, template_cache=cache, preset_mode="all", write_tsv=True)
+    assert res1["ok"] is True
+    assert res1["source"] == "recording.dat"
+    assert res1["n_excluded"] == 1  # cluster 3 (noise) excluded
+    assert res1["recomputed"] == 3 and res1["cache_hits"] == 0
+    assert (phy_dir / "auto_merge_suggestions.tsv").is_file()
+    pairs1 = {(r["cluster_a"], r["cluster_b"]) for r in res1["rows"]}
+    assert (0, 1) in pairs1
+    assert all(3 not in p and 2 not in p for p in pairs1)
+
+    # Re-run without changing clusters -> 100% cache hit
+    snap2 = icp._capture_live_automerge_snapshot(ctrl, exclude_noise=True, exclude_mua=False, generation=2)
+    res2 = icp._compute_official_automerge_from_snapshot(snap2, template_cache=cache, preset_mode="all", write_tsv=True)
+    assert res2["cache_hits"] == 3 and res2["recomputed"] == 0
+
+
+def test_live_automerge_snippet_raw_waveforms_and_subset_fallback(tmp_path: Path):
+    """Verify live official auto_merge works on 4-wire snippet raw_waveforms.npy and _phy_spikes_subset fallback."""
+    pytest.importorskip("spikeinterface")
+    pytest.importorskip("probeinterface")
+
+    sr = 40000.0
+    n_ch = 8
+    n_win = 56
+    t_ax = np.arange(n_win, dtype=np.float32)
+    wf_1d = (-130.0 * np.exp(-0.5 * ((t_ax - 17.0) / 2.2) ** 2) + 40.0 * np.exp(-0.5 * ((t_ax - 32.0) / 4.0) ** 2)).astype(np.float32)
+    wf_4 = wf_1d[:, None] * np.array([1.0, 0.7, 0.4, 0.2], dtype=np.float32)[None, :]
+
+    t_u0 = np.arange(1000, 100000, 400, dtype=np.int64)
+    t_u1 = np.arange(102000, 200000, 400, dtype=np.int64)
+    samples = np.concatenate([t_u0, t_u1])
+    labels = np.concatenate([np.zeros(len(t_u0), dtype=np.int64), np.ones(len(t_u1), dtype=np.int64)])
+    n_tot = len(samples)
+
+    ch_pos = np.array([[0, 0], [25, 0], [0, 25], [25, 25], [300, 0], [325, 0], [300, 25], [325, 25]], dtype=np.float32)
+    ch_shanks = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
+
+    # Case A: raw_waveforms.npy (4-wire sparse)
+    dir_raw = tmp_path / "snip_raw"
+    dir_raw.mkdir()
+    np.save(dir_raw / "channel_positions.npy", ch_pos)
+    np.save(dir_raw / "channel_shanks.npy", ch_shanks)
+    raw_wf = np.broadcast_to(wf_4[None, :, :], (n_tot, n_win, 4)).copy()
+    np.save(dir_raw / "raw_waveforms.npy", raw_wf)
+    np.save(dir_raw / "_phy_spikes_subset.spikes.npy", np.arange(n_tot, dtype=np.int64))
+    np.save(dir_raw / "_phy_spikes_subset.waveforms.npy", raw_wf)
+    np.save(dir_raw / "_phy_spikes_subset.channels.npy", np.tile(np.array([0, 1, 2, 3], dtype=np.int32), (n_tot, 1)))
+
+    ctrl_a = SimpleNamespace(
+        model=SimpleNamespace(
+            dir_path=dir_raw, sample_rate=sr, duration=6.0, spike_samples=samples,
+            channel_positions=ch_pos, channel_shanks=ch_shanks, channel_mapping=np.arange(n_ch, dtype=np.int32),
+            n_channels=n_ch, templates=None, spike_templates=None,
+        ),
+        supervisor=SimpleNamespace(
+            clustering=SimpleNamespace(spike_clusters=labels, cluster_ids=np.array([0, 1])),
+            cluster_meta=SimpleNamespace(get=lambda _c, _cid: "unsorted"),
+        ),
+    )
+    snap_a = icp._capture_live_automerge_snapshot(ctrl_a)
+    res_a = icp._compute_official_automerge_from_snapshot(snap_a, preset_mode="all", write_tsv=True)
+    assert res_a["ok"] is True and res_a["source"] == "raw_waveforms.npy"
+    assert (0, 1) in {(r["cluster_a"], r["cluster_b"]) for r in res_a["rows"]}
+
+    # Case B: _phy_spikes_subset fallback (remove raw_waveforms.npy)
+    (dir_raw / "raw_waveforms.npy").unlink()
+    snap_b = icp._capture_live_automerge_snapshot(ctrl_a)
+    res_b = icp._compute_official_automerge_from_snapshot(snap_b, preset_mode="all", write_tsv=True)
+    assert res_b["ok"] is True and res_b["source"] == "_phy_spikes_subset"
+    assert (0, 1) in {(r["cluster_a"], r["cluster_b"]) for r in res_b["rows"]}
