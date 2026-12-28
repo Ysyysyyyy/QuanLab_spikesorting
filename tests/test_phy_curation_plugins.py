@@ -544,21 +544,57 @@ def test_live_automerge_recording_dat_recompute_cache_and_noise_exclusion(tmp_pa
     )
 
     cache: dict = {}
+    sh_cache: dict = {}
     snap1 = icp._capture_live_automerge_snapshot(ctrl, exclude_noise=True, exclude_mua=False, generation=1)
-    res1 = icp._compute_official_automerge_from_snapshot(snap1, template_cache=cache, preset_mode="all", write_tsv=True)
+    res1 = icp._compute_official_automerge_from_snapshot(
+        snap1, template_cache=cache, shank_cache=sh_cache, preset_mode="all", write_tsv=True
+    )
     assert res1["ok"] is True
     assert res1["source"] == "recording.dat"
     assert res1["n_excluded"] == 1  # cluster 3 (noise) excluded
     assert res1["recomputed"] == 3 and res1["cache_hits"] == 0
+    assert res1["shanks_recomputed"] == 1 and res1["shanks_cached"] == 0
     assert (phy_dir / "auto_merge_suggestions.tsv").is_file()
     pairs1 = {(r["cluster_a"], r["cluster_b"]) for r in res1["rows"]}
     assert (0, 1) in pairs1
     assert all(3 not in p and 2 not in p for p in pairs1)
 
-    # Re-run without changing clusters -> 100% cache hit
+    # Re-run without changing clusters -> 100% template + shank cache hit
     snap2 = icp._capture_live_automerge_snapshot(ctrl, exclude_noise=True, exclude_mua=False, generation=2)
-    res2 = icp._compute_official_automerge_from_snapshot(snap2, template_cache=cache, preset_mode="all", write_tsv=True)
+    res2 = icp._compute_official_automerge_from_snapshot(
+        snap2, template_cache=cache, shank_cache=sh_cache, preset_mode="all", write_tsv=True
+    )
     assert res2["cache_hits"] == 3 and res2["recomputed"] == 0
+    assert res2["shanks_cached"] == 1 and res2["shanks_recomputed"] == 0
+
+
+def test_live_automerge_late_supervisor_binding_and_error_recovery(tmp_path: Path):
+    """Verify Phy BaseController.__init__ order (supervisor attached AFTER attach_plugins) binds events & recovers from errors."""
+    phylib_evt = pytest.importorskip("phylib.utils.event")
+
+    ctrl = SimpleNamespace(model=SimpleNamespace(dir_path=tmp_path), supervisor=None)
+    plugin = icp.InVivoCurationPlugin()
+    plugin.attach_to_controller(ctrl)
+    mgr = ctrl._invivo_automerge_manager
+    assert mgr._supervisor_bound is False
+
+    # Now Phy constructs supervisor and emits controller_ready
+    sup = SimpleNamespace(clustering=SimpleNamespace(spike_clusters=np.array([0, 1]), cluster_ids=np.array([0, 1])))
+    ctrl.supervisor = sup
+    phylib_evt.emit("controller_ready", ctrl)
+    assert mgr._supervisor_bound is True
+
+    # Emitting cluster event on supervisor must mark dirty and bump generation
+    g0 = mgr.generation
+    phylib_evt.emit("cluster", sup, SimpleNamespace(description="split"))
+    assert mgr.generation == g0 + 1
+    assert mgr.is_dirty is True
+
+    # Simulated worker error must reset is_running=False (never deadlock)
+    mgr.is_running = True
+    mgr._on_worker_finished({"ok": False, "error": "RuntimeError: simulated", "rows": [], "generation": mgr.generation})
+    assert mgr.is_running is False
+    assert "simulated" in mgr.status_text
 
 
 def test_live_automerge_snippet_raw_waveforms_and_subset_fallback(tmp_path: Path):
