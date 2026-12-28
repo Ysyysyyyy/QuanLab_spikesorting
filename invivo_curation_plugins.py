@@ -19,11 +19,15 @@ Provides two sibling plugins alongside `TetrodeReclusterPlugin`:
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import sys
+import time
 import traceback
 from typing import Any, Sequence
 
@@ -1002,11 +1006,13 @@ def _compute_official_template_metrics_for_cluster(
         p2t_s = float(get_peak_to_trough_duration(peaks_info, sr_up))
         ratios = get_waveform_ratios(wf_up, peaks_info)
         widths = get_waveform_widths(peaks_info, sr_up)
-        flatness = float(get_waveform_baseline_flatness(wf_up, sr_up, baseline_window_ms=(0.0, 0.5)))
-
         out["num_positive_peaks"] = int(n_pos)
         out["num_negative_peaks"] = int(n_neg)
         out["peak_to_trough_duration"] = p2t_s
+        trough_idx = int(np.argmax(np.abs(wf_up)))
+        trough_ms = float(trough_idx) / float(sr_up) * 1000.0
+        baseline_end_ms = max(0.05, min(0.5, trough_ms - 0.15)) if trough_ms < 0.65 else 0.5
+        flatness = float(get_waveform_baseline_flatness(wf_up, sr_up, baseline_window_ms=(0.0, baseline_end_ms)))
         out["waveform_baseline_flatness"] = flatness
         out.update({k: float(v) for k, v in ratios.items()})
         out.update({k: float(v) for k, v in widths.items()})
@@ -1427,15 +1433,1030 @@ def _compute_hidden_set_for_preset(columns: Sequence[str], preset: str) -> set[s
 
 
 # =============================================================================
+# Live Official SpikeInterface Auto-Merge Engine (`auto_merge_suggestions.tsv`)
+# =============================================================================
+DEFAULT_AUTOMERGE_PREFS_PATH = Path.home() / ".phy" / "invivo_automerge_prefs.json"
+AUTOMERGE_VALID_MODES = ("realtime", "on_save", "manual")
+AUTOMERGE_VALID_PRESETS = ("both", "all", "similarity_correlograms", "temporal_splits", "x_contaminations")
+AUTOMERGE_DEFAULT_PREFS: dict[str, Any] = {
+    "update_mode": "realtime",
+    "preset": "both",
+    "exclude_noise": True,
+    "exclude_mua": False,
+    "debounce_ms": 1500,
+}
+
+
+def load_automerge_prefs(path: Path | None = None) -> dict[str, Any]:
+    """Load persisted live auto-merge preferences from `~/.phy/invivo_automerge_prefs.json`."""
+    p = path or DEFAULT_AUTOMERGE_PREFS_PATH
+    prefs = dict(AUTOMERGE_DEFAULT_PREFS)
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if data.get("update_mode") in AUTOMERGE_VALID_MODES:
+                    prefs["update_mode"] = data["update_mode"]
+                if data.get("preset") in AUTOMERGE_VALID_PRESETS:
+                    prefs["preset"] = data["preset"]
+                if "exclude_noise" in data:
+                    prefs["exclude_noise"] = bool(data["exclude_noise"])
+                if "exclude_mua" in data:
+                    prefs["exclude_mua"] = bool(data["exclude_mua"])
+                if "debounce_ms" in data:
+                    prefs["debounce_ms"] = max(200, min(10000, int(data["debounce_ms"])))
+        except Exception as exc:
+            logger.debug(f"Could not read automerge prefs from {p}: {exc}")
+    return prefs
+
+
+def save_automerge_prefs(prefs: dict[str, Any], path: Path | None = None) -> Path:
+    """Persist live auto-merge preferences to `~/.phy/invivo_automerge_prefs.json`."""
+    p = path or DEFAULT_AUTOMERGE_PREFS_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    clean = {
+        "update_mode": prefs.get("update_mode", "realtime") if prefs.get("update_mode") in AUTOMERGE_VALID_MODES else "realtime",
+        "preset": prefs.get("preset", "both") if prefs.get("preset") in AUTOMERGE_VALID_PRESETS else "both",
+        "exclude_noise": bool(prefs.get("exclude_noise", True)),
+        "exclude_mua": bool(prefs.get("exclude_mua", False)),
+        "debounce_ms": max(200, min(10000, int(prefs.get("debounce_ms", 1500)))),
+    }
+    p.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+@contextlib.contextmanager
+def _si_numpy1_compat():
+    """Translate `np.argsort(..., stable=True)` -> `kind='stable'` for SpikeInterface>=0.105 on NumPy 1.x."""
+    if tuple(int(x) for x in np.__version__.split(".")[:2]) >= (2, 0):
+        yield
+        return
+
+    orig_argsort = np.argsort
+
+    def _argsort_compat(a, axis=-1, kind=None, order=None, *, stable=None):
+        if stable is not None and kind is None:
+            kind = "stable" if stable else "quicksort"
+        return orig_argsort(a, axis=axis, kind=kind, order=order)
+
+    np.argsort = _argsort_compat
+    try:
+        yield
+    finally:
+        np.argsort = orig_argsort
+
+
+def _parse_params_py_dat_info(dir_path: Path) -> dict[str, Any]:
+    """Parse `params.py` safely via AST to resolve `dat_path`, `dtype`, `n_channels_dat`, and `offset`."""
+    info: dict[str, Any] = {"dat_path": None, "dtype": "int16", "n_channels_dat": 0, "offset": 0}
+    params_py = dir_path / "params.py"
+    if not params_py.is_file():
+        return info
+    try:
+        tree = ast.parse(params_py.read_text(encoding="utf-8"), filename=str(params_py))
+        parsed: dict[str, Any] = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                try:
+                    parsed[node.targets[0].id] = ast.literal_eval(node.value)
+                except Exception:
+                    pass
+        if "dtype" in parsed and parsed["dtype"]:
+            info["dtype"] = str(parsed["dtype"])
+        if "n_channels_dat" in parsed and parsed["n_channels_dat"]:
+            info["n_channels_dat"] = int(parsed["n_channels_dat"])
+        if "offset" in parsed and parsed["offset"] is not None:
+            info["offset"] = int(parsed["offset"])
+        raw_dp = parsed.get("dat_path")
+        if isinstance(raw_dp, (list, tuple)) and raw_dp:
+            raw_dp = raw_dp[0]
+        if isinstance(raw_dp, str) and raw_dp.strip():
+            cand = Path(raw_dp)
+            if not cand.is_absolute():
+                cand = (dir_path / cand).resolve()
+            if cand.is_file():
+                info["dat_path"] = cand
+    except Exception as exc:
+        logger.debug(f"Could not parse params.py at {params_py}: {exc}")
+    if info["dat_path"] is None and (dir_path / "recording.dat").is_file():
+        info["dat_path"] = (dir_path / "recording.dat").resolve()
+    return info
+
+
+def _capture_live_automerge_snapshot(
+    controller: Any,
+    exclude_noise: bool = True,
+    exclude_mua: bool = False,
+    generation: int = 0,
+) -> dict[str, Any]:
+    """Capture a thread-safe copy of live Phy clustering, metadata, and file paths on the Qt main thread."""
+    model = getattr(controller, "model", None)
+    sup = getattr(controller, "supervisor", None)
+    clustering = getattr(sup, "clustering", None)
+    if model is None or clustering is None:
+        raise RuntimeError("Phy controller model/clustering is unavailable.")
+
+    dir_path = Path(getattr(model, "dir_path", ".")).resolve()
+    sr = float(getattr(model, "sample_rate", 20000.0) or 20000.0)
+    spike_samples = np.asarray(getattr(model, "spike_samples", np.zeros(0, dtype=np.int64)), dtype=np.int64).copy()
+    spike_clusters = np.asarray(getattr(clustering, "spike_clusters", np.zeros(0, dtype=np.int64)), dtype=np.int64).copy()
+    live_cids = [int(c) for c in getattr(clustering, "cluster_ids", np.unique(spike_clusters))]
+    dur_s = float(getattr(model, "duration", 0.0) or 0.0)
+    if dur_s <= 0.0 and len(spike_samples) > 0:
+        dur_s = float(np.max(spike_samples) + 1) / sr
+
+    cmeta = getattr(sup, "cluster_meta", None)
+    cluster_groups: dict[int, str] = {}
+    for cid in live_cids:
+        grp = "unsorted"
+        if cmeta is not None and hasattr(cmeta, "get"):
+            try:
+                val = cmeta.get("group", cid)
+                if val is not None and str(val).strip():
+                    grp = str(val).strip().lower()
+            except Exception:
+                pass
+        cluster_groups[cid] = grp
+
+    ch_pos = getattr(model, "channel_positions", None)
+    if ch_pos is None and (dir_path / "channel_positions.npy").is_file():
+        ch_pos = np.load(dir_path / "channel_positions.npy")
+    ch_pos_arr = np.asarray(ch_pos, dtype=np.float32).copy() if ch_pos is not None else np.zeros((0, 2), dtype=np.float32)
+
+    n_ch = int(ch_pos_arr.shape[0]) if ch_pos_arr.ndim == 2 and ch_pos_arr.shape[0] > 0 else int(
+        getattr(model, "n_channels", 0) or 0
+    )
+    if n_ch == 0 and (dir_path / "channel_map.npy").is_file():
+        n_ch = int(len(np.load(dir_path / "channel_map.npy")))
+    if ch_pos_arr.shape[0] != n_ch and n_ch > 0:
+        ch_pos_arr = np.column_stack([np.zeros(n_ch, dtype=np.float32), np.arange(n_ch, dtype=np.float32) * 25.0])
+
+    ch_shanks = getattr(model, "channel_shanks", None)
+    if ch_shanks is None:
+        for cand_name in ("channel_shanks.npy", "channel_groups.npy"):
+            if (dir_path / cand_name).is_file():
+                ch_shanks = np.load(dir_path / cand_name)
+                break
+    ch_shanks_arr = (
+        np.asarray(ch_shanks, dtype=np.int32).ravel()[:n_ch].copy()
+        if ch_shanks is not None and len(ch_shanks) >= n_ch
+        else np.zeros(n_ch, dtype=np.int32)
+    )
+
+    ch_map = getattr(model, "channel_mapping", None)
+    if ch_map is None and (dir_path / "channel_map.npy").is_file():
+        ch_map = np.load(dir_path / "channel_map.npy")
+    ch_map_arr = (
+        np.asarray(ch_map, dtype=np.int32).ravel()[:n_ch].copy()
+        if ch_map is not None and len(ch_map) >= n_ch
+        else np.arange(n_ch, dtype=np.int32)
+    )
+
+    dat_info = _parse_params_py_dat_info(dir_path)
+    if dat_info["dat_path"] is None:
+        dp = getattr(model, "dat_path", None)
+        if dp:
+            cand = Path(dp[0] if isinstance(dp, (list, tuple)) else dp)
+            if not cand.is_absolute():
+                cand = (dir_path / cand).resolve()
+            if cand.is_file():
+                dat_info["dat_path"] = cand
+    if dat_info["n_channels_dat"] <= 0:
+        dat_info["n_channels_dat"] = int(getattr(model, "n_channels_dat", 0) or (int(np.max(ch_map_arr)) + 1 if len(ch_map_arr) else n_ch))
+
+    static_templates = getattr(model, "templates", None)
+    n_win = int(static_templates.shape[1]) if static_templates is not None and getattr(static_templates, "ndim", 0) >= 2 else 0
+    if n_win <= 0:
+        for wf_name in ("raw_waveforms.npy", "_phy_spikes_subset.waveforms.npy"):
+            wf_p = dir_path / wf_name
+            if wf_p.is_file():
+                try:
+                    mm = np.load(wf_p, mmap_mode="r")
+                    try:
+                        if mm.ndim == 3 and mm.shape[1] >= 10:
+                            n_win = int(mm.shape[1])
+                    finally:
+                        m_obj = getattr(mm, "_mmap", None)
+                        if m_obj is not None:
+                            m_obj.close()
+                    if n_win > 0:
+                        break
+                except Exception:
+                    pass
+    if n_win <= 0:
+        n_win = max(20, int(round(0.003 * sr)))
+
+    if n_win <= 64 and sr >= 35000.0:
+        nbefore = min(n_win - 2, max(1, int(round(0.0004 * sr))))
+    else:
+        nbefore = min(n_win - 2, max(1, int(round(0.001 * sr))))
+
+    st_arr = getattr(model, "spike_templates", None)
+    spike_templates_copy = np.asarray(st_arr, dtype=np.int32).copy() if st_arr is not None and len(st_arr) == len(spike_samples) else None
+    static_tmpl_copy = np.asarray(static_templates, dtype=np.float32).copy() if static_templates is not None else None
+    tmpl_ind_copy = np.load(dir_path / "template_ind.npy").copy() if (dir_path / "template_ind.npy").is_file() else None
+
+    return {
+        "dir_path": dir_path,
+        "sample_rate": sr,
+        "spike_samples": spike_samples,
+        "spike_clusters": spike_clusters,
+        "live_cids": live_cids,
+        "duration_sec": dur_s,
+        "cluster_groups": cluster_groups,
+        "n_channels": n_ch,
+        "channel_positions": ch_pos_arr,
+        "channel_shanks": ch_shanks_arr,
+        "channel_mapping": ch_map_arr,
+        "dat_info": dat_info,
+        "n_win": n_win,
+        "nbefore": nbefore,
+        "spike_templates": spike_templates_copy,
+        "static_templates": static_tmpl_copy,
+        "template_ind": tmpl_ind_copy,
+        "exclude_noise": bool(exclude_noise),
+        "exclude_mua": bool(exclude_mua),
+        "generation": int(generation),
+    }
+
+
+def _resolve_unit_wire_channels(
+    sids: np.ndarray,
+    n_wires: int,
+    n_ch: int,
+    ch_shanks: np.ndarray,
+    sub_sp_sorted: np.ndarray | None,
+    sub_sp_order: np.ndarray | None,
+    sub_ch: np.ndarray | None,
+    spike_templates: np.ndarray | None,
+    template_ind: np.ndarray | None,
+) -> np.ndarray | None:
+    """Resolve physical `(n_wires,)` channel indices for a sparse/tetrode-snippet cluster."""
+    if n_wires == n_ch:
+        return np.arange(n_ch, dtype=np.int64)
+    if sub_sp_sorted is not None and sub_ch is not None and len(sub_sp_sorted) > 0:
+        pos = np.searchsorted(sub_sp_sorted, sids[: min(len(sids), 64)])
+        valid = (pos < len(sub_sp_sorted)) & (sub_sp_sorted[np.minimum(pos, len(sub_sp_sorted) - 1)] == sids[: min(len(sids), 64)])
+        if np.any(valid):
+            orig_i = sub_sp_order[pos[valid][0]]
+            chs = np.asarray(sub_ch[orig_i], dtype=np.int64).ravel()
+            chs = chs[(chs >= 0) & (chs < n_ch)]
+            if len(chs) == n_wires:
+                return chs
+    if spike_templates is not None and template_ind is not None and len(spike_templates) > int(sids[0]):
+        tid = int(spike_templates[int(sids[0])])
+        if 0 <= tid < len(template_ind):
+            chs = np.asarray(template_ind[tid], dtype=np.int64).ravel()
+            chs = chs[(chs >= 0) & (chs < n_ch)]
+            if len(chs) == n_wires:
+                return chs
+    return None
+
+
+def _compute_live_templates_from_snapshot(
+    snapshot: dict[str, Any],
+    template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] | None = None,
+    max_spikes_per_unit: int = 300,
+) -> tuple[list[int], np.ndarray, dict[str, Any]]:
+    """Compute live per-cluster `(n_win, n_ch)` mean templates incrementally with deterministic spike-signature cache."""
+    dir_path: Path = snapshot["dir_path"]
+    spike_clusters: np.ndarray = snapshot["spike_clusters"]
+    cluster_groups: dict[int, str] = snapshot["cluster_groups"]
+    n_ch: int = snapshot["n_channels"]
+    n_win: int = snapshot["n_win"]
+    nbefore: int = snapshot["nbefore"]
+    ch_shanks: np.ndarray = snapshot["channel_shanks"]
+    ch_map: np.ndarray = snapshot["channel_mapping"]
+    ch_pos: np.ndarray = snapshot["channel_positions"]
+    spike_samples: np.ndarray = snapshot["spike_samples"]
+
+    active_cids: list[int] = []
+    n_excluded = 0
+    for cid in snapshot["live_cids"]:
+        grp = cluster_groups.get(cid, "unsorted")
+        if snapshot["exclude_noise"] and grp == "noise":
+            n_excluded += 1
+            continue
+        if snapshot["exclude_mua"] and grp == "mua":
+            n_excluded += 1
+            continue
+        active_cids.append(cid)
+
+    if not active_cids or n_ch <= 0:
+        return [], np.zeros((0, n_win, max(1, n_ch)), dtype=np.float32), {
+            "source": "none",
+            "cache_hits": 0,
+            "recomputed": 0,
+            "n_excluded": n_excluded,
+        }
+
+    # Build spike-id lists per active cluster
+    cid_to_sids: dict[int, np.ndarray] = {}
+    cid_to_sig: dict[int, tuple[int, int, int, int, int]] = {}
+    active_set = set(active_cids)
+    # Fast vectorized grouping
+    mask_act = np.isin(spike_clusters, np.asarray(active_cids, dtype=np.int64))
+    act_idx = np.flatnonzero(mask_act)
+    act_cls = spike_clusters[act_idx]
+    order = np.argsort(act_cls, kind="mergesort")
+    sorted_cls = act_cls[order]
+    sorted_idx = act_idx[order]
+    uniq_cls, starts, counts = np.unique(sorted_cls, return_index=True, return_counts=True)
+    for uc, st_i, cnt in zip(uniq_cls, starts, counts):
+        c_int = int(uc)
+        if c_int not in active_set or int(cnt) <= 0:
+            continue
+        sids = np.sort(sorted_idx[st_i : st_i + cnt])
+        cid_to_sids[c_int] = sids
+        cid_to_sig[c_int] = (c_int, int(len(sids)), int(sids[0]), int(sids[-1]), int(np.sum(sids)))
+
+    active_cids = [c for c in active_cids if c in cid_to_sids]
+    if not active_cids:
+        return [], np.zeros((0, n_win, n_ch), dtype=np.float32), {
+            "source": "none",
+            "cache_hits": 0,
+            "recomputed": 0,
+            "n_excluded": n_excluded,
+        }
+
+    if template_cache is not None:
+        valid_sigs = set(cid_to_sig.values())
+        for stale_k in [k for k in list(template_cache.keys()) if k not in valid_sigs]:
+            del template_cache[stale_k]
+
+    templates_out = np.zeros((len(active_cids), n_win, n_ch), dtype=np.float32)
+    cache_hits = 0
+    recomputed = 0
+    sources_used: list[str] = []
+    misses: list[tuple[int, int]] = []
+
+    for out_i, cid in enumerate(active_cids):
+        sig = cid_to_sig[cid]
+        if template_cache is not None and sig in template_cache:
+            cached_arr, cached_src = template_cache[sig]
+            if cached_arr.shape == (n_win, n_ch):
+                templates_out[out_i] = cached_arr
+                sources_used.append(cached_src)
+                cache_hits += 1
+                continue
+        misses.append((out_i, cid))
+
+    if misses:
+        # Open available read-only sources once across all cache misses
+        raw_mm = None
+        dat_mm = None
+        sub_sp_sorted = sub_sp_order = sub_wf_mm = sub_ch = None
+
+        raw_path = dir_path / "raw_waveforms.npy"
+        if raw_path.is_file():
+            try:
+                raw_mm = np.load(raw_path, mmap_mode="r")
+            except Exception as exc:
+                logger.debug(f"Could not mmap raw_waveforms.npy: {exc}")
+
+        dat_info = snapshot["dat_info"]
+        dat_path: Path | None = dat_info.get("dat_path")
+        n_ch_dat = int(dat_info.get("n_channels_dat") or n_ch)
+        if dat_path is not None and dat_path.is_file() and n_ch_dat > 0:
+            try:
+                dt = np.dtype(dat_info.get("dtype", "int16"))
+                offset = int(dat_info.get("offset", 0))
+                n_bytes = dat_path.stat().st_size - offset
+                n_samp_dat = n_bytes // (dt.itemsize * n_ch_dat)
+                if n_samp_dat > n_win:
+                    dat_mm = np.memmap(dat_path, dtype=dt, mode="r", offset=offset, shape=(n_samp_dat, n_ch_dat))
+            except Exception as exc:
+                logger.debug(f"Could not mmap recording.dat ({dat_path}): {exc}")
+
+        sub_sp_p = dir_path / "_phy_spikes_subset.spikes.npy"
+        sub_wf_p = dir_path / "_phy_spikes_subset.waveforms.npy"
+        sub_ch_p = dir_path / "_phy_spikes_subset.channels.npy"
+        if sub_sp_p.is_file() and sub_wf_p.is_file():
+            try:
+                sub_sp = np.asarray(np.load(sub_sp_p), dtype=np.int64).ravel()
+                sub_sp_order = np.argsort(sub_sp)
+                sub_sp_sorted = sub_sp[sub_sp_order]
+                sub_wf_mm = np.load(sub_wf_p, mmap_mode="r")
+                if sub_ch_p.is_file():
+                    sub_ch = np.load(sub_ch_p)
+            except Exception as exc:
+                logger.debug(f"Could not load _phy_spikes_subset: {exc}")
+
+        try:
+            for out_i, cid in misses:
+                sids = cid_to_sids[cid]
+                if len(sids) > max_spikes_per_unit:
+                    sel_idx = np.linspace(0, len(sids) - 1, max_spikes_per_unit, dtype=np.int64)
+                    sample_sids = sids[sel_idx]
+                else:
+                    sample_sids = sids
+
+                tmpl = np.zeros((n_win, n_ch), dtype=np.float32)
+                src_tag = "none"
+
+                # Priority 1: Full raw_waveforms.npy (snippet / MClust --save-full-waveforms)
+                if raw_mm is not None and raw_mm.ndim == 3 and int(raw_mm.shape[0]) > int(np.max(sample_sids)):
+                    w_raw = np.asarray(raw_mm[sample_sids], dtype=np.float32)
+                    n_w_raw = int(w_raw.shape[2])
+                    n_pts_use = min(n_win, int(w_raw.shape[1]))
+                    if n_w_raw == n_ch:
+                        tmpl[:n_pts_use, :] = np.mean(w_raw[:, :n_pts_use, :], axis=0)
+                        src_tag = "raw_waveforms.npy"
+                    else:
+                        wire_chs = _resolve_unit_wire_channels(
+                            sids, n_w_raw, n_ch, ch_shanks,
+                            sub_sp_sorted, sub_sp_order, sub_ch,
+                            snapshot["spike_templates"], snapshot["template_ind"],
+                        )
+                        if wire_chs is not None:
+                            tmpl[:n_pts_use, wire_chs] = np.mean(w_raw[:, :n_pts_use, :], axis=0)
+                            src_tag = "raw_waveforms.npy"
+
+                # Priority 2: recording.dat (continuous full-recording source)
+                if src_tag == "none" and dat_mm is not None and len(spike_samples) > int(np.max(sample_sids)):
+                    n_tot_dat = int(dat_mm.shape[0])
+                    nafter = n_win - nbefore
+                    if n_ch > 64 and len(ch_pos) == n_ch:
+                        # Restrict high-density probe extraction to nearest 16 channels around initial peak channel
+                        seed_chs = _resolve_unit_wire_channels(
+                            sids, min(16, n_ch), n_ch, ch_shanks,
+                            sub_sp_sorted, sub_sp_order, sub_ch,
+                            snapshot["spike_templates"], snapshot["template_ind"],
+                        )
+                        if seed_chs is not None and len(seed_chs) > 0:
+                            center = ch_pos[seed_chs[0], :2]
+                            dists = np.linalg.norm(ch_pos[:, :2] - center[None, :], axis=1)
+                            local_chs = np.argsort(dists)[:16]
+                        else:
+                            local_chs = np.arange(min(16, n_ch), dtype=np.int64)
+                    else:
+                        local_chs = np.arange(n_ch, dtype=np.int64)
+                    dat_cols = ch_map[local_chs]
+                    valid_col = (dat_cols >= 0) & (dat_cols < n_ch_dat)
+                    local_chs = local_chs[valid_col]
+                    dat_cols = dat_cols[valid_col]
+
+                    if len(dat_cols) > 0:
+                        acc = np.zeros((n_win, len(dat_cols)), dtype=np.float64)
+                        n_used = 0
+                        for st in spike_samples[sample_sids]:
+                            s0 = int(st) - nbefore
+                            s1 = int(st) + nafter
+                            if s0 < 0 or s1 > n_tot_dat:
+                                continue
+                            seg = np.asarray(dat_mm[s0:s1][:, dat_cols], dtype=np.float32)
+                            seg = seg - np.median(seg, axis=0, keepdims=True)
+                            acc += seg
+                            n_used += 1
+                        if n_used > 0:
+                            tmpl[:, local_chs] = (acc / float(n_used)).astype(np.float32)
+                            src_tag = "recording.dat"
+
+                # Priority 3: _phy_spikes_subset.waveforms.npy (when --no-copy-binary / --no-save-full-waveforms)
+                if src_tag == "none" and sub_sp_sorted is not None and sub_wf_mm is not None and len(sub_sp_sorted) > 0:
+                    pos = np.searchsorted(sub_sp_sorted, sids)
+                    valid = (pos < len(sub_sp_sorted)) & (sub_sp_sorted[np.minimum(pos, len(sub_sp_sorted) - 1)] == sids)
+                    matched_pos = pos[valid]
+                    if len(matched_pos) >= 1:
+                        if len(matched_pos) > max_spikes_per_unit:
+                            matched_pos = matched_pos[np.linspace(0, len(matched_pos) - 1, max_spikes_per_unit, dtype=np.int64)]
+                        orig_idx = sub_sp_order[matched_pos]
+                        w_sub = np.asarray(sub_wf_mm[orig_idx], dtype=np.float32)
+                        n_pts_use = min(n_win, int(w_sub.shape[1]))
+                        n_w_sub = int(w_sub.shape[2])
+                        if n_w_sub == n_ch:
+                            tmpl[:n_pts_use, :] = np.mean(w_sub[:, :n_pts_use, :], axis=0)
+                            src_tag = "_phy_spikes_subset"
+                        elif sub_ch is not None:
+                            chs = np.asarray(sub_ch[orig_idx[0]], dtype=np.int64).ravel()
+                            chs = chs[(chs >= 0) & (chs < n_ch)]
+                            if len(chs) == n_w_sub:
+                                tmpl[:n_pts_use, chs] = np.mean(w_sub[:, :n_pts_use, :], axis=0)
+                                src_tag = "_phy_spikes_subset"
+
+                # Priority 4: Last-resort static templates weighted average
+                if src_tag == "none" and snapshot["static_templates"] is not None and snapshot["spike_templates"] is not None:
+                    st_all = snapshot["static_templates"]
+                    tids = snapshot["spike_templates"][sids]
+                    u_tids, t_cnts = np.unique(tids, return_counts=True)
+                    valid_t = (u_tids >= 0) & (u_tids < st_all.shape[0])
+                    if np.any(valid_t):
+                        u_tids = u_tids[valid_t]
+                        t_cnts = t_cnts[valid_t].astype(np.float64)
+                        w_sum = np.tensordot(t_cnts / np.sum(t_cnts), st_all[u_tids], axes=(0, 0))
+                        n_pts_use = min(n_win, w_sum.shape[0])
+                        n_ch_use = min(n_ch, w_sum.shape[1])
+                        tmpl[:n_pts_use, :n_ch_use] = w_sum[:n_pts_use, :n_ch_use]
+                        src_tag = "static_templates_fallback"
+
+                templates_out[out_i] = tmpl
+                sources_used.append(src_tag)
+                recomputed += 1
+                if template_cache is not None and src_tag != "none":
+                    template_cache[cid_to_sig[cid]] = (tmpl.copy(), src_tag)
+        finally:
+            for mm_obj in (raw_mm, dat_mm, sub_wf_mm):
+                if mm_obj is not None:
+                    m_handle = getattr(mm_obj, "_mmap", None)
+                    if m_handle is not None:
+                        try:
+                            m_handle.close()
+                        except Exception:
+                            pass
+
+    dom_source = "none"
+    if sources_used:
+        vals, cnts = np.unique(np.asarray(sources_used), return_counts=True)
+        dom_source = str(vals[int(np.argmax(cnts))])
+
+    return active_cids, templates_out, {
+        "source": dom_source,
+        "cache_hits": cache_hits,
+        "recomputed": recomputed,
+        "n_excluded": n_excluded,
+    }
+
+
+def _write_automerge_tsv_atomic(tsv_path: Path, rows: list[dict[str, Any]]) -> None:
+    """Atomically write `auto_merge_suggestions.tsv` using a temp file + `os.replace`."""
+    import csv as _csv
+
+    tmp_path = tsv_path.with_name(".auto_merge_suggestions.tsv.tmp")
+    with open(tmp_path, "w", newline="", encoding="utf-8") as fh:
+        w = _csv.writer(fh, delimiter="\t")
+        w.writerow([
+            "cluster_a", "cluster_b", "tetrode", "preset",
+            "cos_sim", "template_diff", "presence_dist_s",
+            "n_spikes_a", "n_spikes_b", "status",
+        ])
+        for r in rows:
+            w.writerow([
+                r.get("cluster_a", ""),
+                r.get("cluster_b", ""),
+                r.get("tetrode", 0),
+                r.get("preset", ""),
+                r.get("cos_sim", ""),
+                r.get("template_diff", ""),
+                r.get("presence_dist_s", ""),
+                r.get("n_spikes_a", 0),
+                r.get("n_spikes_b", 0),
+                r.get("status", "suggested"),
+            ])
+    os.replace(tmp_path, tsv_path)
+
+
+def _compute_official_automerge_from_snapshot(
+    snapshot: dict[str, Any],
+    template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] | None = None,
+    preset_mode: str = "both",
+    max_spikes_per_unit: int = 300,
+    write_tsv: bool = True,
+) -> dict[str, Any]:
+    """Compute official `spikeinterface.curation.compute_merge_unit_groups` on live Phy clusters."""
+    t0 = time.time()
+    try:
+        import spikeinterface.core as sc
+        import spikeinterface.curation as scur
+        from spikeinterface.core.sortinganalyzer import get_extension_class
+        from probeinterface import Probe, ProbeGroup
+    except ImportError as exc:
+        return {"ok": False, "error": f"spikeinterface/probeinterface unavailable: {exc}", "rows": []}
+
+    dir_path: Path = snapshot["dir_path"]
+    tsv_path = dir_path / "auto_merge_suggestions.tsv"
+    sr: float = snapshot["sample_rate"]
+    n_ch: int = snapshot["n_channels"]
+    n_win: int = snapshot["n_win"]
+    nbefore: int = snapshot["nbefore"]
+    ch_shanks: np.ndarray = snapshot["channel_shanks"]
+
+    active_cids, templates_arr, stats = _compute_live_templates_from_snapshot(
+        snapshot,
+        template_cache=template_cache,
+        max_spikes_per_unit=max_spikes_per_unit,
+    )
+    if len(active_cids) < 2:
+        if write_tsv and dir_path.is_dir():
+            _write_automerge_tsv_atomic(tsv_path, [])
+        return {
+            "ok": True,
+            "rows": [],
+            "tsv_path": str(tsv_path),
+            "source": stats["source"],
+            "cache_hits": stats["cache_hits"],
+            "recomputed": stats["recomputed"],
+            "n_active_units": len(active_cids),
+            "n_excluded": stats["n_excluded"],
+            "preset_mode": preset_mode,
+            "elapsed_s": time.time() - t0,
+            "generation": snapshot["generation"],
+        }
+
+    spike_clusters = snapshot["spike_clusters"]
+    spike_samples = snapshot["spike_samples"]
+    mask_act = np.isin(spike_clusters, np.asarray(active_cids, dtype=np.int64))
+    act_samples = spike_samples[mask_act]
+    act_labels = spike_clusters[mask_act]
+    order = np.argsort(act_samples, kind="mergesort")
+    act_samples = act_samples[order]
+    act_labels = act_labels[order]
+
+    unit_ids_arr = np.asarray(active_cids, dtype=np.int64)
+    id_to_idx = {cid: idx for idx, cid in enumerate(active_cids)}
+    n_spk_map = {cid: int(np.sum(act_labels == cid)) for cid in active_cids}
+
+    # Map each active unit to its dominant shank via peak-to-peak amplitude channel
+    unit_shank_map: dict[int, int] = {}
+    multi_shank = len(np.unique(ch_shanks)) > 1
+    for idx, cid in enumerate(active_cids):
+        ptp = np.ptp(templates_arr[idx], axis=0)
+        best_ch = int(np.argmax(ptp))
+        unit_shank_map[cid] = int(ch_shanks[best_ch]) if best_ch < len(ch_shanks) else 0
+
+    probe = Probe(ndim=2, si_units="um")
+    ch_pos = snapshot["channel_positions"]
+    if len(ch_pos) != n_ch:
+        ch_pos = np.column_stack([np.zeros(n_ch, dtype=np.float32), np.arange(n_ch, dtype=np.float32) * 25.0])
+    probe.set_contacts(positions=ch_pos[:, :2], shapes="circle", shape_params={"radius": 5.0}, shank_ids=ch_shanks)
+    probe.set_device_channel_indices(np.arange(n_ch))
+    pg = ProbeGroup()
+    pg.add_probe(probe)
+
+    n_total_samples = max(
+        int(np.max(spike_samples)) + n_win if len(spike_samples) else n_win + 1,
+        int(round(snapshot["duration_sec"] * sr)),
+    )
+
+    if preset_mode == "both":
+        presets = ("temporal_splits", "similarity_correlograms")
+    elif preset_mode == "all":
+        presets = ("temporal_splits", "similarity_correlograms", "x_contaminations")
+    else:
+        presets = (preset_mode,)
+
+    rows: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[int, int, str]] = set()
+
+    with _si_numpy1_compat():
+        sorting = sc.NumpySorting.from_samples_and_labels(
+            act_samples,
+            act_labels,
+            sampling_frequency=float(sr),
+            unit_ids=unit_ids_arr,
+        )
+        sa = sc.SortingAnalyzer(
+            sorting=sorting,
+            recording=None,
+            format="memory",
+            sparsity=None,
+            rec_attributes={
+                "sampling_frequency": float(sr),
+                "channel_ids": np.arange(n_ch, dtype=np.int32),
+                "num_channels": int(n_ch),
+                "num_samples": [int(n_total_samples)],
+                "dtype": "float32",
+                "is_filtered": True,
+                "probegroup": pg,
+                "properties": {"group": ch_shanks},
+            },
+        )
+        t_ext = get_extension_class("templates")(sa)
+        t_ext.params = {
+            "ms_before": float(nbefore) / float(sr) * 1000.0,
+            "ms_after": float(n_win - nbefore) / float(sr) * 1000.0,
+            "operators": ["average"],
+        }
+        t_ext.run_info = {"run_completed": True, "runtime_s": 0.0}
+        t_ext.data["average"] = templates_arr
+        sa.extensions["templates"] = t_ext
+
+        sa.compute("unit_locations")
+        sa.compute("correlograms", window_ms=50.0, bin_ms=1.0)
+        sim_ext = sa.compute("template_similarity", method="l1")
+        sim_mat = sim_ext.get_data() if sim_ext is not None else None
+        if sim_mat is not None:
+            sim_mat = np.nan_to_num(sim_mat, nan=0.0, posinf=1.0, neginf=0.0)
+
+        for preset in presets:
+            try:
+                groups, outs = scur.compute_merge_unit_groups(
+                    sa,
+                    preset=preset,
+                    resolve_graph=True,
+                    compute_needed_extensions=True,
+                    extra_outputs=True,
+                    force_copy=True,
+                )
+            except Exception as exc:
+                logger.debug(f"Live official auto_merge ({preset}) skipped: {exc}")
+                continue
+            tmpl_diff = outs.get("templates_diff")
+            pres_dist = outs.get("presence_distances")
+            for grp in groups:
+                g_list = [int(u) for u in grp]
+                for i in range(len(g_list)):
+                    for j in range(i + 1, len(g_list)):
+                        ua, ub = min(g_list[i], g_list[j]), max(g_list[i], g_list[j])
+                        if ua == ub:
+                            continue
+                        if multi_shank and unit_shank_map.get(ua) != unit_shank_map.get(ub):
+                            continue
+                        key = (ua, ub, preset)
+                        if key in seen_pairs:
+                            continue
+                        seen_pairs.add(key)
+                        ia, ib = id_to_idx.get(ua), id_to_idx.get(ub)
+                        cos_v = float(sim_mat[ia, ib]) if (sim_mat is not None and ia is not None and ib is not None) else float("nan")
+                        td_v = float(tmpl_diff[ia, ib]) if (tmpl_diff is not None and ia is not None and ib is not None) else float("nan")
+                        pd_v = float(pres_dist[ia, ib]) if (pres_dist is not None and ia is not None and ib is not None) else float("nan")
+                        rows.append(
+                            {
+                                "cluster_a": ua,
+                                "cluster_b": ub,
+                                "tetrode": unit_shank_map.get(ua, 0) + 1,
+                                "preset": preset,
+                                "cos_sim": round(cos_v, 4) if np.isfinite(cos_v) else "",
+                                "template_diff": round(td_v, 4) if np.isfinite(td_v) else "",
+                                "presence_dist_s": round(pd_v, 2) if np.isfinite(pd_v) else "",
+                                "n_spikes_a": n_spk_map.get(ua, 0),
+                                "n_spikes_b": n_spk_map.get(ub, 0),
+                                "status": "suggested",
+                            }
+                        )
+
+    if write_tsv and dir_path.is_dir():
+        _write_automerge_tsv_atomic(tsv_path, rows)
+
+    return {
+        "ok": True,
+        "rows": rows,
+        "tsv_path": str(tsv_path),
+        "source": stats["source"],
+        "cache_hits": stats["cache_hits"],
+        "recomputed": stats["recomputed"],
+        "n_active_units": len(active_cids),
+        "n_excluded": stats["n_excluded"],
+        "preset_mode": preset_mode,
+        "elapsed_s": time.time() - t0,
+        "generation": snapshot["generation"],
+    }
+
+
+class _LiveAutoMergeManager:
+    """Debounced background QThread coordinator keeping `auto_merge_suggestions.tsv` in sync with Phy edits."""
+
+    def __init__(self, controller: Any) -> None:
+        self.controller = controller
+        self.prefs: dict[str, Any] = load_automerge_prefs()
+        self.template_cache: dict[tuple[int, int, int, int, int], tuple[np.ndarray, str]] = {}
+        self.generation: int = 0
+        self.is_dirty: bool = False
+        self.is_running: bool = False
+        self.pending_rerun: bool = False
+        self.last_result: dict[str, Any] | None = None
+        self.status_text: str = "就绪（等待操作或加载中）"
+        self._listeners: list[Any] = []
+        self._timer: Any = None
+        self._worker: Any = None
+        self._disposed: bool = False
+
+    def add_listener(self, cb: Any) -> None:
+        if cb not in self._listeners:
+            self._listeners.append(cb)
+
+    def remove_listener(self, cb: Any) -> None:
+        if cb in self._listeners:
+            self._listeners.remove(cb)
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception as exc:
+                logger.debug(f"AutoMerge listener error: {exc}")
+
+    def update_prefs(self, **kwargs) -> None:
+        self.prefs.update(kwargs)
+        save_automerge_prefs(self.prefs)
+        if self.prefs.get("update_mode") == "realtime" and self.is_dirty:
+            self._schedule_timer(int(self.prefs.get("debounce_ms", 1500)))
+        self._notify()
+
+    def _ensure_timer(self) -> Any:
+        if self._timer is not None or self._disposed:
+            return self._timer
+        try:
+            from PyQt5.QtCore import QTimer
+
+            t = QTimer()
+            t.setSingleShot(True)
+            t.timeout.connect(self.trigger_now)
+            self._timer = t
+        except Exception:
+            self._timer = None
+        return self._timer
+
+    def _schedule_timer(self, delay_ms: int) -> None:
+        t = self._ensure_timer()
+        if t is not None:
+            t.start(max(100, int(delay_ms)))
+
+    def on_cluster_event(self) -> None:
+        if self._disposed:
+            return
+        self.generation += 1
+        self.is_dirty = True
+        mode = self.prefs.get("update_mode", "realtime")
+        if mode == "realtime":
+            self.status_text = "检测到簇变动，将在 1.5s 后后台官方重算..."
+            self._schedule_timer(int(self.prefs.get("debounce_ms", 1500)))
+        elif mode == "on_save":
+            self.status_text = "簇已变动（将在 Ctrl+S 保存时自动重算）"
+        else:
+            self.status_text = "簇已变动（手动模式：请点击“立即官方重算”）"
+        self._notify()
+
+    def on_save_event(self) -> None:
+        if self._disposed:
+            return
+        mode = self.prefs.get("update_mode", "realtime")
+        dir_path = getattr(getattr(self.controller, "model", None), "dir_path", None)
+        missing = bool(dir_path and not (Path(dir_path) / "auto_merge_suggestions.tsv").is_file())
+        if mode in ("realtime", "on_save") and (self.is_dirty or missing):
+            self.trigger_now()
+
+    def schedule_initial_if_missing(self) -> None:
+        if self._disposed:
+            return
+        dir_path = getattr(getattr(self.controller, "model", None), "dir_path", None)
+        if not dir_path:
+            return
+        tsv_path = Path(dir_path) / "auto_merge_suggestions.tsv"
+        if not tsv_path.is_file() and self.prefs.get("update_mode", "realtime") != "manual":
+            self.is_dirty = True
+            self.status_text = "老数据缺少 auto_merge_suggestions.tsv，准备后台自动生成..."
+            self._schedule_timer(800)
+
+    def trigger_now(self) -> None:
+        if self._disposed:
+            return
+        if self.is_running:
+            self.pending_rerun = True
+            self.status_text = "后台重算中，结束后将自动同步最新变动..."
+            self._notify()
+            return
+
+        try:
+            snap = _capture_live_automerge_snapshot(
+                self.controller,
+                exclude_noise=bool(self.prefs.get("exclude_noise", True)),
+                exclude_mua=bool(self.prefs.get("exclude_mua", False)),
+                generation=self.generation,
+            )
+        except Exception as exc:
+            self.status_text = f"无法捕获实时簇状态: {exc}"
+            self._notify()
+            return
+
+        preset_mode = str(self.prefs.get("preset", "both"))
+        cache_ref = self.template_cache
+        self.is_running = True
+        self.pending_rerun = False
+        self.status_text = f"正在后台官方重算 ({preset_mode})..."
+        self._notify()
+
+        try:
+            from PyQt5.QtCore import QThread, pyqtSignal
+
+            class _AutoMergeWorker(QThread):
+                finished_result = pyqtSignal(dict)
+
+                def run(self_w):
+                    res = _compute_official_automerge_from_snapshot(
+                        snap,
+                        template_cache=cache_ref,
+                        preset_mode=preset_mode,
+                        write_tsv=True,
+                    )
+                    self_w.finished_result.emit(res)
+
+            worker = _AutoMergeWorker()
+            worker.finished_result.connect(self._on_worker_finished)
+            worker.finished.connect(worker.deleteLater)
+            self._worker = worker
+            worker.start()
+        except Exception:
+            # Synchronous fallback if QThread cannot start (e.g. headless without QCoreApplication)
+            res = _compute_official_automerge_from_snapshot(
+                snap,
+                template_cache=cache_ref,
+                preset_mode=preset_mode,
+                write_tsv=True,
+            )
+            self._on_worker_finished(res)
+
+    def _on_worker_finished(self, res: dict[str, Any]) -> None:
+        self.is_running = False
+        self._worker = None
+        if self._disposed:
+            return
+        self.last_result = res
+        if res.get("ok"):
+            stale = int(res.get("generation", 0)) < self.generation
+            self.is_dirty = stale
+            n_sug = len(res.get("rows", []))
+            src = res.get("source", "none")
+            hits = int(res.get("cache_hits", 0))
+            recomp = int(res.get("recomputed", 0))
+            dt_s = float(res.get("elapsed_s", 0.0))
+            self.status_text = (
+                f"已同步官方建议 {n_sug} 对 | 波形源: {src} | "
+                f"重算 {recomp} 簇 / 缓存命中 {hits} 簇 | {dt_s:.2f}s"
+            )
+            if stale or self.pending_rerun:
+                self.pending_rerun = False
+                if self.prefs.get("update_mode", "realtime") == "realtime":
+                    self._schedule_timer(400)
+        else:
+            self.status_text = f"官方重算跳过/失败: {res.get('error', 'unknown')}"
+        self._notify()
+
+    def cleanup(self) -> None:
+        self._disposed = True
+        if self._timer is not None:
+            try:
+                self._timer.stop()
+            except Exception:
+                pass
+        if self._worker is not None:
+            try:
+                if self._worker.isRunning():
+                    self._worker.wait(2000)
+            except Exception:
+                pass
+
+
+# =============================================================================
 # Interactive Qt5 Dialogs for Merge Inspector (`Alt+P`) & Official QC (`Alt+J`)
 # =============================================================================
+def _load_auto_merge_suggestions(controller: Any) -> list[dict[str, Any]]:
+    """Load official `auto_merge_suggestions.tsv` (filtered to live unmerged cluster pairs)."""
+    model = getattr(controller, "model", None)
+    dir_path = getattr(model, "dir_path", None)
+    if not dir_path:
+        return []
+    tsv_path = Path(dir_path) / "auto_merge_suggestions.tsv"
+    if not tsv_path.is_file():
+        return []
+    live_ids = {
+        int(c)
+        for c in getattr(getattr(getattr(controller, "supervisor", None), "clustering", None), "cluster_ids", ())
+    }
+    rows: list[dict[str, Any]] = []
+    try:
+        import csv as _csv
+
+        with open(tsv_path, "r", newline="", encoding="utf-8") as f:
+            reader = _csv.DictReader(f, delimiter="\t")
+            for r in reader:
+                try:
+                    ca = int(r["cluster_a"])
+                    cb = int(r["cluster_b"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ca == cb or str(r.get("status", "")).strip().lower() == "merged":
+                    continue
+                if live_ids and (ca not in live_ids or cb not in live_ids):
+                    continue
+                rows.append(
+                    {
+                        "cluster_a": ca,
+                        "cluster_b": cb,
+                        "tetrode": r.get("tetrode", ""),
+                        "preset": r.get("preset", ""),
+                        "cos_sim": r.get("cos_sim", ""),
+                        "template_diff": r.get("template_diff", ""),
+                        "presence_dist_s": r.get("presence_dist_s", ""),
+                        "n_spikes_a": r.get("n_spikes_a", ""),
+                        "n_spikes_b": r.get("n_spikes_b", ""),
+                        "status": r.get("status", "suggested"),
+                    }
+                )
+    except Exception as exc:
+        logger.debug(f"Could not read auto_merge_suggestions.tsv: {exc}")
+        return []
+    return rows
+
+
 def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
     from PyQt5.QtWidgets import (
+        QAbstractItemView,
+        QCheckBox,
+        QComboBox,
         QDialog,
         QHBoxLayout,
         QHeaderView,
         QLabel,
-        QMessageBox,
         QPushButton,
         QTableWidget,
         QTableWidgetItem,
@@ -1443,50 +2464,192 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
         QWidget,
     )
 
-    cids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
-    if len(cids) < 2:
-        QMessageBox.information(
-            parent_gui if isinstance(parent_gui, QWidget) else None,
-            "Merge Inspector",
-            "请先在 ClusterView / SimilarityView 中选中至少 2 个簇，再按 Alt+P 进行合并体检。",
-        )
-        return
+    mgr: _LiveAutoMergeManager | None = getattr(controller, "_invivo_automerge_manager", None)
+    if mgr is None:
+        mgr = _LiveAutoMergeManager(controller)
+        controller._invivo_automerge_manager = mgr
 
-    with _get_busy_cursor_ctx():
-        diag = _compute_merge_diagnostics(controller, cids)
+    cids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
+    suggestions = _load_auto_merge_suggestions(controller)
 
     dlg = QDialog(parent_gui if isinstance(parent_gui, QWidget) else None)
-    dlg.setWindowTitle(f"[Pairwise Merge Inspector] Clusters {cids}")
-    dlg.resize(780, 420)
+    dlg.setWindowTitle(
+        f"[Pairwise Merge Inspector] Clusters {cids}"
+        if len(cids) >= 2
+        else "[Pairwise Merge Inspector] Official Auto-Merge Suggestions"
+    )
+    dlg.resize(900, 620)
     vbox = QVBoxLayout(dlg)
 
-    summary_lbl = QLabel(
-        f"<b>合并评估结论:</b> {diag['verdict']}<br>"
-        f"单簇最高 ISI_viol: <b>{max(diag['individual_isi_viol'].values()):.4f}</b> &nbsp;|&nbsp; "
-        f"合并后总脉冲数: <b>{diag['merged_spikes']:,}</b> &nbsp;|&nbsp; "
-        f"合并后 RP 污染: <b>{diag['merged_rp_contam']:.4f}</b> &nbsp;|&nbsp; "
-        f"SpikeInterface Q_gain: <b>{diag['q_gain']:+.3f}</b>"
-    )
+    # Top control bar for live official auto_merge_suggestions.tsv
+    ctrl_row = QHBoxLayout()
+    ctrl_row.addWidget(QLabel("<b>更新模式:</b>"))
+    mode_combo = QComboBox(dlg)
+    mode_combo.addItem("实时防抖 (操作后自动重算)", "realtime")
+    mode_combo.addItem("仅 Ctrl+S 保存时重算", "on_save")
+    mode_combo.addItem("仅手动点击重算", "manual")
+    idx_m = mode_combo.findData(mgr.prefs.get("update_mode", "realtime"))
+    if idx_m >= 0:
+        mode_combo.setCurrentIndex(idx_m)
+    ctrl_row.addWidget(mode_combo)
+
+    ctrl_row.addWidget(QLabel("<b>官方预设:</b>"))
+    preset_combo = QComboBox(dlg)
+    preset_combo.addItem("both (时程+相关图)", "both")
+    preset_combo.addItem("all (含交叉不应期)", "all")
+    preset_combo.addItem("similarity_correlograms", "similarity_correlograms")
+    preset_combo.addItem("temporal_splits", "temporal_splits")
+    preset_combo.addItem("x_contaminations", "x_contaminations")
+    idx_p = preset_combo.findData(mgr.prefs.get("preset", "both"))
+    if idx_p >= 0:
+        preset_combo.setCurrentIndex(idx_p)
+    ctrl_row.addWidget(preset_combo)
+
+    cb_excl_noise = QCheckBox("排除 noise", dlg)
+    cb_excl_noise.setChecked(bool(mgr.prefs.get("exclude_noise", True)))
+    cb_excl_mua = QCheckBox("排除 mua", dlg)
+    cb_excl_mua.setChecked(bool(mgr.prefs.get("exclude_mua", False)))
+    ctrl_row.addWidget(cb_excl_noise)
+    ctrl_row.addWidget(cb_excl_mua)
+
+    btn_recompute = QPushButton("立即官方重算 (Recompute Official)", dlg)
+    ctrl_row.addStretch(1)
+    ctrl_row.addWidget(btn_recompute)
+    vbox.addLayout(ctrl_row)
+
+    live_status_lbl = QLabel(f"<b>实时状态:</b> {mgr.status_text}", dlg)
+    live_status_lbl.setWordWrap(True)
+    vbox.addWidget(live_status_lbl)
+
+    sug_header_lbl = QLabel(f"<b>官方 SpikeInterface 自动合并建议 ({len(suggestions)} 对，来自 auto_merge_suggestions.tsv):</b>", dlg)
+    vbox.addWidget(sug_header_lbl)
+
+    sug_cols = [
+        "cluster_a", "cluster_b", "tetrode", "preset",
+        "cos_sim", "template_diff", "presence_dist_s", "n_spikes_a", "n_spikes_b",
+    ]
+    sug_tbl = QTableWidget(len(suggestions), len(sug_cols), dlg)
+    sug_tbl.setHorizontalHeaderLabels(sug_cols)
+    sug_tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+    sug_tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+    sug_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    sug_state = {"rows": suggestions}
+
+    def _fill_sug_table() -> None:
+        rows_now = _load_auto_merge_suggestions(controller)
+        sug_state["rows"] = rows_now
+        sug_header_lbl.setText(
+            f"<b>官方 SpikeInterface 自动合并建议 ({len(rows_now)} 对，来自 auto_merge_suggestions.tsv):</b>"
+        )
+        live_status_lbl.setText(f"<b>实时状态:</b> {mgr.status_text}")
+        btn_recompute.setEnabled(not mgr.is_running)
+        sug_tbl.setRowCount(len(rows_now))
+        for r_i, srow in enumerate(rows_now):
+            for c_i, key in enumerate(sug_cols):
+                sug_tbl.setItem(r_i, c_i, QTableWidgetItem(str(srow.get(key, ""))))
+
+    _fill_sug_table()
+    vbox.addWidget(sug_tbl, 1)
+
+    sug_btn_row = QHBoxLayout()
+    btn_sel_pair = QPushButton("定位选中建议对 (Select Pair)", dlg)
+    btn_merge_pair = QPushButton("一键合并此建议对 (Merge Pair — Ctrl+Z 可撤回)", dlg)
+    sug_btn_row.addStretch(1)
+    sug_btn_row.addWidget(btn_sel_pair)
+    sug_btn_row.addWidget(btn_merge_pair)
+    vbox.addLayout(sug_btn_row)
+
+    summary_lbl = QLabel("请在上方选择一组建议对，或选中至少 2 个簇进行实时合并体检。", dlg)
     summary_lbl.setWordWrap(True)
-    vbox.addWidget(summary_lbl)
 
     cols = [
         "pair", "n_a", "n_b", "cos_sim", "l1_sim", "ccg_dip_ratio",
         "burst_asym", "time_overlap", "presence_dist_s", "q_gain", "merged_rp_contam", "merged_isi_viol",
     ]
-    tbl = QTableWidget(len(diag["pairs"]), len(cols), dlg)
+    tbl = QTableWidget(0, len(cols), dlg)
     tbl.setHorizontalHeaderLabels(cols)
     tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-    for r_idx, row in enumerate(diag["pairs"]):
-        for c_idx, key in enumerate(cols):
-            val = row.get(key, "")
-            txt = f"{val:.4f}" if isinstance(val, float) and np.isfinite(val) else str(val)
-            tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+
+    btn_merge = QPushButton("确认合并所选簇 (Merge Selected — Ctrl+Z 可撤回)", dlg)
+
+    def _populate_diagnostics(pair_cids: list[int]) -> None:
+        if len(pair_cids) < 2:
+            tbl.setRowCount(0)
+            btn_merge.setEnabled(False)
+            return
+        with _get_busy_cursor_ctx():
+            diag = _compute_merge_diagnostics(controller, pair_cids)
+        summary_lbl.setText(
+            f"<b>合并评估结论 ({pair_cids}):</b> {diag['verdict']}<br>"
+            f"单簇最高 ISI_viol: <b>{max(diag['individual_isi_viol'].values()):.4f}</b> &nbsp;|&nbsp; "
+            f"合并后总脉冲数: <b>{diag['merged_spikes']:,}</b> &nbsp;|&nbsp; "
+            f"合并后 RP 污染: <b>{diag['merged_rp_contam']:.4f}</b> &nbsp;|&nbsp; "
+            f"SpikeInterface Q_gain: <b>{diag['q_gain']:+.3f}</b>"
+        )
+        tbl.setRowCount(len(diag["pairs"]))
+        for r_idx, row in enumerate(diag["pairs"]):
+            for c_idx, key in enumerate(cols):
+                val = row.get(key, "")
+                txt = f"{val:.4f}" if isinstance(val, float) and np.isfinite(val) else str(val)
+                tbl.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+        btn_merge.setEnabled(True)
+
+    def _selected_sug_pair() -> list[int] | None:
+        row_i = sug_tbl.currentRow()
+        if row_i < 0 or row_i >= len(sug_state["rows"]):
+            if sug_state["rows"]:
+                row_i = 0
+                sug_tbl.selectRow(0)
+            else:
+                return None
+        r = sug_state["rows"][row_i]
+        return [int(r["cluster_a"]), int(r["cluster_b"])]
+
+    def _on_select_pair() -> None:
+        pair = _selected_sug_pair()
+        if pair:
+            controller.supervisor.select(pair)
+            _populate_diagnostics(pair)
+
+    def _on_merge_pair() -> None:
+        pair = _selected_sug_pair()
+        if not pair:
+            return
+        controller.supervisor.select(pair)
+        controller.supervisor.actions.merge()
+        _fill_sug_table()
+        tbl.setRowCount(0)
+        summary_lbl.setText(f"已合并簇 {pair}（可按 Ctrl+Z 撤回）。")
+
+    def _on_prefs_changed() -> None:
+        mgr.update_prefs(
+            update_mode=mode_combo.currentData(),
+            preset=preset_combo.currentData(),
+            exclude_noise=cb_excl_noise.isChecked(),
+            exclude_mua=cb_excl_mua.isChecked(),
+        )
+
+    mode_combo.currentIndexChanged.connect(lambda _i: _on_prefs_changed())
+    preset_combo.currentIndexChanged.connect(lambda _i: _on_prefs_changed())
+    cb_excl_noise.toggled.connect(lambda _c: _on_prefs_changed())
+    cb_excl_mua.toggled.connect(lambda _c: _on_prefs_changed())
+    btn_recompute.clicked.connect(lambda: (_on_prefs_changed(), mgr.trigger_now()))
+    btn_sel_pair.clicked.connect(_on_select_pair)
+    btn_merge_pair.clicked.connect(_on_merge_pair)
+
+    mgr.add_listener(_fill_sug_table)
+
+    # Trigger initial background generation if auto_merge_suggestions.tsv is missing on an older session
+    dir_path = getattr(getattr(controller, "model", None), "dir_path", None)
+    if dir_path and not (Path(dir_path) / "auto_merge_suggestions.tsv").is_file() and not mgr.is_running:
+        mgr.trigger_now()
+
+    vbox.addWidget(summary_lbl)
     vbox.addWidget(tbl, 1)
+    _populate_diagnostics(cids)
 
     btn_row = QHBoxLayout()
-    btn_merge = QPushButton("确认合并所选簇 (Merge Selected — Ctrl+Z 可撤回)")
-    btn_close = QPushButton("关闭 (Close)")
+    btn_close = QPushButton("关闭 (Close)", dlg)
     btn_row.addStretch(1)
     btn_row.addWidget(btn_merge)
     btn_row.addWidget(btn_close)
@@ -1498,7 +2661,10 @@ def _show_merge_inspector_dialog(controller: Any, parent_gui: Any) -> None:
 
     btn_merge.clicked.connect(_do_merge)
     btn_close.clicked.connect(dlg.reject)
-    dlg.exec_()
+    try:
+        dlg.exec_()
+    finally:
+        mgr.remove_listener(_fill_sug_table)
 
 
 def _show_official_qc_dialog(controller: Any, parent_gui: Any) -> None:
@@ -1739,6 +2905,19 @@ class InVivoCurationPlugin(IPlugin):
     """Adds 9 manual denoising, density re-clustering, merge-readiness & official QC tools to Phy."""
 
     def attach_to_controller(self, controller: Any) -> None:
+        mgr = _LiveAutoMergeManager(controller)
+        controller._invivo_automerge_manager = mgr
+        sup = getattr(controller, "supervisor", None)
+
+        if sup is not None:
+            @connect(sender=sup)
+            def on_cluster(sender, up):
+                mgr.on_cluster_event()
+
+            @connect(sender=sup)
+            def on_save_clustering(sender, *args, **kwargs):
+                mgr.on_save_event()
+
         def _prepare_selection(tag: str, min_spikes: int = 10):
             cluster_ids = _normalize_cluster_ids(getattr(controller.supervisor, "selected", []))
             if not cluster_ids:
@@ -1752,6 +2931,12 @@ class InVivoCurationPlugin(IPlugin):
 
         @connect(sender=controller)
         def on_gui_ready(sender, gui):
+            if hasattr(gui, "destroyed") and hasattr(gui.destroyed, "connect"):
+                try:
+                    gui.destroyed.connect(mgr.cleanup)
+                except Exception:
+                    pass
+            mgr.schedule_initial_if_missing()
             # --- 1. Amplitude Cutoff / MAD-IQR Stripper (Alt+A) ---
             @controller.supervisor.actions.add(shortcut="alt+a", menu="Clustering", set_busy=False)
             def strip_amplitude_cutoff():
