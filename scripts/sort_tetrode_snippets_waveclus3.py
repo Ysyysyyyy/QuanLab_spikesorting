@@ -154,6 +154,7 @@ def resolve_waveclus_path(cli_path: str | Path | None = None) -> tuple[Path, str
     if env_wc:
         candidates.append(("WAVECLUS_PATH env", Path(env_wc)))
     script_dir = Path(__file__).resolve().parent
+    candidates.append(("bundled third_party", script_dir.parent / "third_party" / "wave_clus"))
     candidates.append(("bundled script sibling", script_dir / "wave_clus"))
     candidates.append(("workspace root sibling", script_dir.parent / "wave_clus"))
 

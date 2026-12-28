@@ -1355,6 +1355,7 @@ def _find_klustakwik_executable() -> Path | None:
     """Locate official MaskedKlustaKwik binary across repo third_party, Phy config, and PATH."""
     here = Path(__file__).resolve().parent
     candidates = [
+        here.parent / "third_party" / "bin" / "klustakwik.exe",
         here.parents[2] / "third_party" / "bin" / "klustakwik.exe",
         here / "bin" / "klustakwik.exe",
         here.parent / "bin" / "klustakwik.exe",
@@ -1393,6 +1394,8 @@ def _find_waveclus_spc_executable() -> Path | None:
     for name in names:
         candidates.extend(
             [
+                here.parent / "third_party" / "wave_clus" / "SPC" / name,
+                here.parent / "third_party" / "bin" / name,
                 here.parents[2] / "third_party" / "wave_clus" / "SPC" / name,
                 here.parents[2] / "third_party" / "bin" / name,
                 here / "wave_clus" / "SPC" / name,

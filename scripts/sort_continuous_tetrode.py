@@ -1122,6 +1122,11 @@ def run_continuous_tetrode_sorting_pipeline(
                 if pkg_wtemp.is_file():
                     shutil.copy2(pkg_wtemp, wtemp_dst)
                     logger.info(f"  Initialized official Kilosort 4 universal templates: {wtemp_dst}")
+                else:
+                    bundled_wtemp = Path(__file__).resolve().parent.parent / "third_party" / "wTEMP.npz"
+                    if bundled_wtemp.is_file():
+                        shutil.copy2(bundled_wtemp, wtemp_dst)
+                        logger.info(f"  Initialized bundled universal templates: {wtemp_dst}")
         except Exception as e:
             logger.debug(f"  Universal template auto-cache check skipped: {e}")
 

@@ -93,7 +93,7 @@ for /f "delims=" %%P in ('where python 2^>nul') do (
 rem 6. Fallback to Python Launcher (py -3)
 where py >nul 2>nul
 if %ERRORLEVEL%==0 (
-    py -3 "%SCRIPT_DIR%launch_gui.py" %*
+    py -3 "%SCRIPT_DIR%scripts\launch_gui.py" %*
     set "EXIT_CODE=%ERRORLEVEL%"
     if not "%EXIT_CODE%"=="0" pause
     exit /b %EXIT_CODE%
@@ -117,7 +117,7 @@ if exist "!PY_DIR!\Library\bin" (
     set "PATH=!PY_DIR!;!PY_DIR!\Library\mingw-w64\bin;!PY_DIR!\Library\usr\bin;!PY_DIR!\Library\bin;!PY_DIR!\Scripts;!PATH!"
 )
 
-"!PY_EXE!" "%SCRIPT_DIR%launch_gui.py" %*
+"!PY_EXE!" "%SCRIPT_DIR%scripts\launch_gui.py" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
     echo.
