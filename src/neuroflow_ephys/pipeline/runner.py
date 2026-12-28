@@ -9,19 +9,12 @@ import time
 from pathlib import Path
 
 import numpy as np
-import spikeinterface.full as si
 
 from ..config.models import PipelineConfig
 from ..core.logging_utils import setup_logger
 from ..core.manifest import RunManifest, SortingResult
 from ..core.paths import PathResolver
-from ..export.phy import export_to_phy_bundle
-from ..io.readers import load_raw_recording
-from ..postprocess.analyzer import run_postprocessing
-from ..preprocess.pipeline import preprocess_recording
-from ..probes.builders import attach_probe, build_probe
 from ..sort.adapters import run_mclust_adapter, run_snippet_adapter
-from ..sort.continuous import run_continuous_sorter
 from ..version import __version__
 
 
@@ -110,6 +103,14 @@ def run_recipe(cfg: PipelineConfig, resolver: PathResolver | None = None) -> Sor
             cfg, res.manifest, summary_p if summary_p.is_file() else None, resolver, logger
         )
         return res
+
+    import spikeinterface.full as si
+    from ..export.phy import export_to_phy_bundle
+    from ..io.readers import load_raw_recording
+    from ..postprocess.analyzer import run_postprocessing
+    from ..preprocess.pipeline import preprocess_recording
+    from ..probes.builders import attach_probe, build_probe
+    from ..sort.continuous import run_continuous_sorter
 
     t0 = time.time()
     steps = set(cfg.steps)

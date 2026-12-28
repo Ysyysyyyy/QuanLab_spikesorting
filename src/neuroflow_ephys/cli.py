@@ -10,7 +10,6 @@ from pathlib import Path
 from .config.io import export_json_schema, load_config
 from .config.models import ExportConfig, InputConfig, PipelineConfig, PostprocessConfig, PreprocessConfig, ProbeConfig, RuntimeConfig, SorterConfig
 from .core.paths import PathResolver
-from .pipeline.runner import run_recipe
 from .version import __version__
 
 
@@ -123,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     args, unknown = parser.parse_known_args(argv)
 
     if args.command == "run":
+        from .pipeline.runner import run_recipe
+
         resolver = PathResolver.from_env(env_file=args.env_file)
         cfg = load_config(args.recipe, overrides=args.overrides)
         res = run_recipe(cfg, resolver=resolver)
@@ -208,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
             ),
             export=ExportConfig(output_dir=args.output_dir),
         )
+        from .pipeline.runner import run_recipe
+
         run_recipe(cfg)
         return 0
 
@@ -233,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             export=ExportConfig(output_dir=args.output_dir),
             legacy_args=legacy_args,
         )
+        from .pipeline.runner import run_recipe
+
         run_recipe(cfg)
         return 0
 
@@ -242,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
             input=InputConfig(data_path=args.data_path),
             export=ExportConfig(output_dir=args.output_dir),
         )
+        from .pipeline.runner import run_recipe
+
         run_recipe(cfg)
         return 0
 
